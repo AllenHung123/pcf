@@ -169,6 +169,29 @@ func (
 	return util.SearchNFServiceUri(result.NfInstances, serviceName)
 }
 
+func (s *nnrfService) ResolveAMFCommunicationURI(
+	nrfURI, servingNFID string,
+	guami *models.Guami,
+) (string, error) {
+	request := NFDisc.SearchNFInstancesRequest{
+		ServiceNames: []models.Nrf_NFMgmt_ServiceName{models.Nrf_NFMgmt_ServiceName_NAMF_COMM},
+		Guami:        guami,
+	}
+	if servingNFID != "" {
+		request.TargetNfInstanceId = &servingNFID
+	}
+	result, err := s.SendSearchNFInstances(nrfURI, models.Nrf_NFMgmt_NFType_AMF,
+		models.Nrf_NFMgmt_NFType_PCF, request)
+	if err != nil {
+		return "", err
+	}
+	uri := util.SearchNFServiceUri(result.NfInstances, models.Nrf_NFMgmt_ServiceName_NAMF_COMM)
+	if uri == "" {
+		return "", errors.New("AMF Namf_Communication service not found")
+	}
+	return uri, nil
+}
+
 // management
 func (s *nnrfService) BuildNFInstance(
 	context *pcf_context.PCFContext,

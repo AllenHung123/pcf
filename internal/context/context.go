@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 
@@ -47,6 +48,11 @@ type PCFContext struct {
 	AppSessionPool sync.Map
 	// AMF Status Change Subscription related
 	AMFStatusSubsData sync.Map // map[string]AMFStatusSubscriptionData; subscriptionID as key
+	// UE Policy associations are independent from AM and SM policy contexts.
+	uePolicyAssociationMu   sync.Mutex
+	UEPolicyCleanupPool     sync.Map // deleted contexts awaiting AMF unsubscribe compensation
+	UEPolicyAssociationPool sync.Map // map[string]*UEPolicyAssociation; association ID as key
+	uePolicyGeneration      atomic.Uint64
 
 	// lock
 	DefaultUdrURILock sync.RWMutex

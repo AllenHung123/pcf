@@ -13,6 +13,10 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/free5gc/openapi"
+	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/util/metrics/sbi"
 )
 
 func (s *Server) getUePolicyRoutes() []Route {
@@ -45,17 +49,86 @@ func (s *Server) getUePolicyRoutes() []Route {
 }
 
 func (s *Server) HTTPDeleteIndividualUEPolicyAssociation(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{})
+	id := c.Param("polAssoId")
+	if id == "" {
+		writeUEPolicyProblem(c, &models.ProblemDetails{
+			Status: http.StatusBadRequest, Title: "Bad Request", Cause: "MANDATORY_IE_MISSING",
+		})
+		return
+	}
+	if problem := s.Processor().DeleteUEPolicyAssociation(id); problem != nil {
+		writeUEPolicyProblem(c, problem)
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 func (s *Server) HTTPReadIndividualUEPolicyAssociation(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{})
+	response, problem := s.Processor().ReadUEPolicyAssociation(c.Param("polAssoId"))
+	if problem != nil {
+		writeUEPolicyProblem(c, problem)
+		return
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func (s *Server) HTTPReportObservedEventTriggersForIndividualUEPolicyAssociation(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{})
+	var request models.Pcf_UEPolCtrl_PolicyAssociationUpdateRequest
+	if problem := decodeUEPolicyJSON(c, &request); problem != nil {
+		writeUEPolicyProblem(c, problem)
+		return
+	}
+	response, problem := s.Processor().UpdateUEPolicyAssociation(c.Param("polAssoId"), request)
+	if problem != nil {
+		writeUEPolicyProblem(c, problem)
+		return
+	}
+	c.JSON(http.StatusOK, response)
+	if request.UePolReq != "" || request.ConnectState == models.Amf_EvtExpos_CmState_CONNECTED {
+		c.Writer.Flush()
+		id := c.Param("polAssoId")
+		go s.Processor().ResumeUEPolicyDelivery(id, request)
+	}
 }
 
 func (s *Server) HTTPCreateIndividualUEPolicyAssociation(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, gin.H{})
+	var request models.Pcf_UEPolCtrl_PolicyAssociationRequest
+	if problem := decodeUEPolicyJSON(c, &request); problem != nil {
+		writeUEPolicyProblem(c, problem)
+		return
+	}
+	association, response, problem := s.Processor().CreateUEPolicyAssociation(request)
+	if problem != nil {
+		writeUEPolicyProblem(c, problem)
+		return
+	}
+	location := s.Context().GetIPv4Uri() +
+		"/npcf-ue-policy-control/v1/policies/" + association.ID
+	c.Header("Location", location)
+	c.JSON(http.StatusCreated, response)
+	c.Writer.Flush()
+	go s.Processor().StartUEPolicyDelivery(association.ID)
+}
+
+func decodeUEPolicyJSON(c *gin.Context, destination interface{}) *models.ProblemDetails {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
+	body, err := c.GetRawData()
+	if err != nil {
+		return &models.ProblemDetails{
+			Status: http.StatusInternalServerError, Title: "Internal Server Error",
+			Cause: "SYSTEM_FAILURE", Detail: err.Error(),
+		}
+	}
+	if err = openapi.Deserialize(destination, body, "application/json"); err != nil {
+		return &models.ProblemDetails{
+			Status: http.StatusBadRequest, Title: "Malformed request syntax",
+			Cause: "INVALID_MSG_FORMAT", Detail: err.Error(),
+		}
+	}
+	return nil
+}
+
+func writeUEPolicyProblem(c *gin.Context, problem *models.ProblemDetails) {
+	c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+	c.JSON(int(problem.Status), problem)
 }

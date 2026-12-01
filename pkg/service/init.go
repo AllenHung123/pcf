@@ -224,6 +224,7 @@ func (a *PcfApp) Terminate() {
 func (a *PcfApp) terminateProcedure() {
 	logger.MainLog.Infof("Terminating PCF...")
 	a.CallServerStop()
+	a.pcfCtx.StopUEPolicyDelivery()
 
 	// no heartbeat PATCH or re-registration PUT may land after the deregistration
 	a.Consumer().WaitHeartbeatStopped()

@@ -7,7 +7,9 @@ package factory
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,6 +87,7 @@ type Configuration struct {
 	ServiceList     []Service      `yaml:"serviceList,omitempty" valid:"required"`
 	Mongodb         *Mongodb       `yaml:"mongodb" valid:"required"`
 	Locality        string         `yaml:"locality,omitempty" valid:"-"`
+	URSP            *URSPConfig    `yaml:"ursp,omitempty" valid:"-"`
 	// NfHeartBeatTimer is the fallback heartbeat interval in seconds, from 1 to
 	// 3600 as the NRF accepts. The interval the NRF assigns always wins.
 	NfHeartBeatTimer int32 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
@@ -148,11 +151,148 @@ func (c *Configuration) validate() (bool, error) {
 		}
 	}
 
+	if c.URSP != nil {
+		if err := c.URSP.Validate(); err != nil {
+			return false, err
+		}
+	}
+
 	if _, err := govalidator.ValidateStruct(c); err != nil {
 		return false, appendInvalid(err)
 	}
 
 	return true, nil
+}
+
+// URSPConfig is the deliberately small, fixed-policy subset supported by the
+// first UE policy control implementation. New traffic and route components
+// must be added explicitly; unsupported input is never widened to match-all.
+type URSPConfig struct {
+	Enabled bool             `yaml:"enabled"`
+	PlmnID  PLMNConfig       `yaml:"plmnId"`
+	UPSC    uint16           `yaml:"upsc"`
+	T3501   time.Duration    `yaml:"t3501,omitempty"`
+	Rules   []URSPRuleConfig `yaml:"rules"`
+}
+
+const DefaultT3501 = 30 * time.Second
+
+func (c *URSPConfig) T3501Duration() time.Duration {
+	if c == nil || c.T3501 == 0 {
+		return DefaultT3501
+	}
+	return c.T3501
+}
+
+type PLMNConfig struct {
+	MCC string `yaml:"mcc"`
+	MNC string `yaml:"mnc"`
+}
+
+type URSPRuleConfig struct {
+	Precedence                uint8                            `yaml:"precedence"`
+	TrafficDescriptor         URSPTrafficDescriptorConfig      `yaml:"trafficDescriptor"`
+	RouteSelectionDescriptors []RouteSelectionDescriptorConfig `yaml:"routeSelectionDescriptors"`
+}
+
+type URSPTrafficDescriptorConfig struct {
+	MatchAll bool `yaml:"matchAll"`
+}
+
+type RouteSelectionDescriptorConfig struct {
+	Precedence     uint8         `yaml:"precedence"`
+	SSCMode        *uint8        `yaml:"sscMode,omitempty"`
+	SNSSAI         *SNSSAIConfig `yaml:"snssai,omitempty"`
+	DNN            string        `yaml:"dnn,omitempty"`
+	PduSessionType string        `yaml:"pduSessionType,omitempty"`
+}
+
+type SNSSAIConfig struct {
+	SST uint8  `yaml:"sst"`
+	SD  string `yaml:"sd,omitempty"`
+}
+
+var (
+	plmnDigits = regexp.MustCompile(`^[0-9]+$`)
+	sdHex      = regexp.MustCompile(`^[0-9A-Fa-f]{6}$`)
+	dnnLabel   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+)
+
+func (c *URSPConfig) Validate() error {
+	if c == nil || !c.Enabled {
+		return nil
+	}
+	if len(c.PlmnID.MCC) != 3 || !plmnDigits.MatchString(c.PlmnID.MCC) {
+		return fmt.Errorf("invalid URSP PLMN MCC %q: expected three digits", c.PlmnID.MCC)
+	}
+	if (len(c.PlmnID.MNC) != 2 && len(c.PlmnID.MNC) != 3) || !plmnDigits.MatchString(c.PlmnID.MNC) {
+		return fmt.Errorf("invalid URSP PLMN MNC %q: expected two or three digits", c.PlmnID.MNC)
+	}
+	if len(c.Rules) == 0 {
+		return fmt.Errorf("URSP is enabled but no rules are configured")
+	}
+	if c.T3501 < 0 {
+		return fmt.Errorf("URSP T3501 must be positive")
+	}
+
+	rulePrecedence := make(map[uint8]struct{}, len(c.Rules))
+	matchAllCount := 0
+	for i, rule := range c.Rules {
+		if _, exists := rulePrecedence[rule.Precedence]; exists {
+			return fmt.Errorf("duplicate URSP rule precedence %d", rule.Precedence)
+		}
+		rulePrecedence[rule.Precedence] = struct{}{}
+		if !rule.TrafficDescriptor.MatchAll {
+			return fmt.Errorf("URSP rule %d has no supported traffic descriptor", i)
+		}
+		matchAllCount++
+		if matchAllCount > 1 {
+			return fmt.Errorf("URSP contains more than one match-all traffic descriptor")
+		}
+		if len(rule.RouteSelectionDescriptors) == 0 {
+			return fmt.Errorf("URSP rule %d has no route selection descriptor", i)
+		}
+
+		rsdPrecedence := make(map[uint8]struct{}, len(rule.RouteSelectionDescriptors))
+		for j, rsd := range rule.RouteSelectionDescriptors {
+			if _, exists := rsdPrecedence[rsd.Precedence]; exists {
+				return fmt.Errorf("URSP rule %d has duplicate route selection precedence %d", i, rsd.Precedence)
+			}
+			rsdPrecedence[rsd.Precedence] = struct{}{}
+			if err := rsd.validate(); err != nil {
+				return fmt.Errorf("URSP rule %d route selection descriptor %d: %w", i, j, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (r RouteSelectionDescriptorConfig) validate() error {
+	if r.SSCMode == nil && r.SNSSAI == nil && r.DNN == "" && r.PduSessionType == "" {
+		return fmt.Errorf("at least one component is required")
+	}
+	if r.SSCMode != nil && (*r.SSCMode < 1 || *r.SSCMode > 3) {
+		return fmt.Errorf("SSC mode must be 1, 2, or 3")
+	}
+	if r.SNSSAI != nil && r.SNSSAI.SD != "" && !sdHex.MatchString(r.SNSSAI.SD) {
+		return fmt.Errorf("S-NSSAI SD %q must contain six hexadecimal digits", r.SNSSAI.SD)
+	}
+	if r.DNN != "" {
+		if len(r.DNN) > 100 {
+			return fmt.Errorf("DNN exceeds 100 octets")
+		}
+		for _, label := range strings.Split(r.DNN, ".") {
+			if !dnnLabel.MatchString(label) {
+				return fmt.Errorf("invalid DNN %q", r.DNN)
+			}
+		}
+	}
+	switch strings.ToUpper(r.PduSessionType) {
+	case "", "IPV4", "IPV6", "IPV4V6", "UNSTRUCTURED", "ETHERNET":
+	default:
+		return fmt.Errorf("unsupported PDU session type %q", r.PduSessionType)
+	}
+	return nil
 }
 
 type Service struct {

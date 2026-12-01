@@ -1,14 +1,20 @@
 package sbi
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
+	mime_multipart "mime/multipart"
 	"net/http"
 	"slices"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/free5gc/openapi"
+	openapi_multipart "github.com/free5gc/openapi/mediatype/multipart"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
@@ -52,6 +58,104 @@ func (s *Server) getHttpCallBackRoutes() []Route {
 			Pattern: "/amfstatus",
 			APIFunc: s.HTTPAmfStatusChangeNotify,
 		},
+		{
+			Method:  http.MethodPost,
+			Pattern: "/ue-policy/:polAssoId/n1-message-notify",
+			APIFunc: s.HTTPUEPolicyN1MessageNotify,
+		},
+		{
+			Method:  http.MethodPost,
+			Pattern: "/ue-policy/:polAssoId/transfer-failure",
+			APIFunc: s.HTTPUEPolicyTransferFailure,
+		},
+	}
+}
+
+func (s *Server) HTTPUEPolicyN1MessageNotify(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10)
+	mediaType, params, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
+	if err != nil || mediaType != "multipart/related" || params["boundary"] == "" {
+		writeUEPolicyProblem(c, &models.ProblemDetails{
+			Status: http.StatusBadRequest, Title: "Malformed request syntax", Cause: "INVALID_MSG_FORMAT",
+			Detail: "expected multipart/related with a boundary",
+		})
+		return
+	}
+	body, err := c.GetRawData()
+	if err != nil {
+		writeUEPolicyProblem(c, &models.ProblemDetails{
+			Status: http.StatusBadRequest, Title: "Invalid request body", Cause: "INVALID_MSG_FORMAT",
+		})
+		return
+	}
+	if err = validateUEPolicyMultipart(params["boundary"], body); err != nil {
+		writeUEPolicyProblem(c, &models.ProblemDetails{Status: http.StatusBadRequest, Cause: "INVALID_MSG_FORMAT", Detail: err.Error()})
+		return
+	}
+	request := models.N1MessageNotifyRequestBody{}
+	if err = openapi_multipart.Unmarshal(params["boundary"], body, &request); err != nil ||
+		request.JsonData == nil || request.JsonData.N1MessageContainer == nil ||
+		request.JsonData.N1MessageContainer.N1MessageClass != models.Amf_Comm_N1MessageClass_UPDP ||
+		request.JsonData.N1MessageContainer.N1MessageContent == nil || request.BinaryDataN1Message == nil ||
+		request.JsonData.N1NotifySubscriptionId == "" ||
+		request.BinaryDataN1Message.ContentID == "" || len(request.BinaryDataN1Message.Content) < 2 ||
+		len(request.BinaryDataN1Message.Content) > 65535 ||
+		request.JsonData.N1MessageContainer.N1MessageContent.ContentId != request.BinaryDataN1Message.ContentID {
+		detail := "invalid UPDP N1 notification metadata or binary Content-ID"
+		if err != nil {
+			detail = err.Error()
+		}
+		writeUEPolicyProblem(c, &models.ProblemDetails{
+			Status: http.StatusBadRequest, Title: "Malformed request syntax", Cause: "INVALID_MSG_FORMAT", Detail: detail,
+		})
+		return
+	}
+	if err = s.Processor().HandleUEPolicyN1Response(c.Param("polAssoId"),
+		request.JsonData.N1NotifySubscriptionId, request.BinaryDataN1Message.Content); err != nil {
+		writeUEPolicyProblem(c, &models.ProblemDetails{
+			Status: http.StatusBadRequest, Title: "Malformed request syntax", Cause: "INVALID_UPDP", Detail: err.Error(),
+		})
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (s *Server) HTTPUEPolicyTransferFailure(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
+	generation, genErr := strconv.ParseUint(c.Query("transaction"), 10, 64)
+	mediaType, _, mediaErr := mime.ParseMediaType(c.GetHeader("Content-Type"))
+	var notification models.Amf_Comm_N1N2MsgTxfrFailureNotification
+	body, err := c.GetRawData()
+	if err == nil {
+		err = openapi.Deserialize(&notification, body, "application/json")
+	}
+	if mediaErr != nil || mediaType != "application/json" || genErr != nil || generation == 0 || err != nil ||
+		!validUEPolicyTransferFailureCause(notification.Cause) || notification.N1n2MsgDataUri == "" {
+		detail := "transfer failure cause and N1N2 message data URI are required"
+		if err != nil {
+			detail = err.Error()
+		}
+		writeUEPolicyProblem(c, &models.ProblemDetails{
+			Status: http.StatusBadRequest, Title: "Malformed request syntax", Cause: "INVALID_MSG_FORMAT", Detail: detail,
+		})
+		return
+	}
+	s.Processor().HandleUEPolicyTransferFailure(c.Param("polAssoId"), generation, notification)
+	c.Status(http.StatusNoContent)
+}
+
+func validUEPolicyTransferFailureCause(cause models.Amf_Comm_N1N2MessageTransferCause) bool {
+	switch cause {
+	case models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_RESPONDING,
+		models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_REACHABLE_FOR_SESSION,
+		models.Amf_Comm_N1N2MessageTransferCause_TEMPORARY_REJECT_REGISTRATION_ONGOING,
+		models.Amf_Comm_N1N2MessageTransferCause_TEMPORARY_REJECT_HANDOVER_ONGOING,
+		models.Amf_Comm_N1N2MessageTransferCause_REJECTION_DUE_TO_PAGING_RESTRICTION,
+		models.Amf_Comm_N1N2MessageTransferCause_AN_NOT_RESPONDING,
+		models.Amf_Comm_N1N2MessageTransferCause_FAILURE_CAUSE_UNSPECIFIED:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -191,4 +295,45 @@ func (s *Server) HTTPUdrInfluenceDataUpdateNotify(c *gin.Context) {
 	}
 
 	s.Processor().HandleInfluenceDataUpdateNotify(c, supi, pduSessionId, trafficInfluDataNotif)
+}
+
+// Do not let duplicate JSON parts overwrite notification correlation fields.
+func validateUEPolicyMultipart(boundary string, body []byte) error {
+	reader := mime_multipart.NewReader(bytes.NewReader(body), boundary)
+	seenIDs := make(map[string]bool)
+	parts, jsonParts := 0, 0
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		parts++
+		if parts > 2 {
+			return fmt.Errorf("UPDP notification requires exactly two parts")
+		}
+		kind, _, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
+		if err != nil {
+			return err
+		}
+		if kind == "application/json" {
+			jsonParts++
+		}
+		id := part.Header.Get("Content-ID")
+		if id != "" {
+			if seenIDs[id] {
+				return fmt.Errorf("duplicate multipart Content-ID")
+			}
+			seenIDs[id] = true
+		}
+		if err := part.Close(); err != nil {
+			return err
+		}
+	}
+	if parts != 2 || jsonParts != 1 {
+		return fmt.Errorf("expected one JSON and one N1 binary part")
+	}
+	return nil
 }
