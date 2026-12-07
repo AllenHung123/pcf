@@ -19,6 +19,32 @@ configuration:
     rules:
       - precedence: 10
         trafficDescriptor:
+          destinationIPv4: 198.51.100.20/32
+          protocol: UDP
+          destinationPort: 4000
+        routeSelectionDescriptors:
+          - precedence: 10
+            sscMode: 1
+            snssai:
+              sst: 1
+              sd: "010203"
+            dnn: lowlatency
+            pduSessionType: IPV4
+      - precedence: 20
+        trafficDescriptor:
+          destinationIPv4: 198.51.100.10/32
+          protocol: TCP
+          destinationPort: 5201
+        routeSelectionDescriptors:
+          - precedence: 10
+            sscMode: 1
+            snssai:
+              sst: 1
+              sd: "010203"
+            dnn: video
+            pduSessionType: IPV4
+      - precedence: 255
+        trafficDescriptor:
           matchAll: true
         routeSelectionDescriptors:
           - precedence: 10
@@ -26,20 +52,23 @@ configuration:
             snssai:
               sst: 1
               sd: "010203"
-            dnn: internet
+            dnn: video
             pduSessionType: IPV4
 ```
 
-The initial subset accepts only a match-all traffic descriptor. Route
-selection descriptors support SSC mode, S-NSSAI, DNN and PDU session type
-(`IPV4`, `IPV6`, `IPV4V6`, `UNSTRUCTURED` or `ETHERNET`). Invalid or
-unsupported input fails configuration validation and is never converted to a
-match-all rule.
+Traffic descriptors support Match-all or a combination of a destination IPv4
+CIDR prefix, `TCP`/`UDP`, and either a single destination port or a destination
+port range. A range is written as `destinationPortRange: {low: 4000, high:
+4010}`. Route selection descriptors support SSC mode, S-NSSAI, DNN and PDU
+session type (`IPV4`, `IPV6`, `IPV4V6`, `UNSTRUCTURED` or `ETHERNET`). Invalid
+or unsupported input fails configuration validation and is never converted to
+a Match-all rule.
 
-A match-all traffic descriptor applies the same route selection to all matching
-UE traffic. It cannot demonstrate or validate automatic per-application traffic
-steering; that requires an application-specific traffic descriptor, which is
-outside this MVP.
+Lower numeric precedence values have higher priority. The encoder orders rules
+and route selection descriptors by precedence without modifying configuration.
+If present, the sole Match-all rule must have lower priority than every specific
+rule. A Match-all component cannot be combined with an IP, protocol or port
+component.
 
 `t3501` is network-dependent and defaults to 30 seconds when omitted. The PCF
 retransmits the saved command on expiries one through four and aborts on the
@@ -82,5 +111,6 @@ Namf multipart N1 data and protected NAS UL/DL transport. PCF changes alone do
 not provide that AMF behavior or real-UE conformance.
 
 The fixed policy is limited to non-roaming, 3GPP access. The reference profile
-uses IPv4 and SSC mode 1. App-specific/FQDN/IP traffic descriptors, UDR or
-Webconsole policy updates, and SMF/UPF/RAN changes are not implemented.
+uses IPv4 and SSC mode 1. OS/application identifiers, IPv6, local address/port,
+FQDN and dynamic traffic descriptors, UDR or Webconsole policy updates, and
+SMF/UPF/RAN changes are not implemented.

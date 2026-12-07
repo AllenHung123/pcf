@@ -33,7 +33,75 @@ func TestURSPConfigRejectsDuplicateRulePrecedence(t *testing.T) {
 func TestURSPConfigRejectsUnsupportedTrafficDescriptor(t *testing.T) {
 	cfg := validURSPConfig()
 	cfg.Rules[0].TrafficDescriptor.MatchAll = false
-	require.ErrorContains(t, cfg.Validate(), "no supported traffic descriptor")
+	require.ErrorContains(t, cfg.Validate(), "no supported traffic descriptor component")
+}
+
+func TestURSPConfigAcceptsIPPortRulesAndMatchAllFallback(t *testing.T) {
+	cfg := validURSPConfig()
+	udpPort := uint16(4000)
+	cfg.Rules = []URSPRuleConfig{
+		{
+			Precedence: 10,
+			TrafficDescriptor: URSPTrafficDescriptorConfig{
+				DestinationIPv4: "198.51.100.20/32",
+				Protocol:        "UDP",
+				DestinationPort: &udpPort,
+			},
+			RouteSelectionDescriptors: []RouteSelectionDescriptorConfig{{DNN: "lowlatency"}},
+		},
+		{
+			Precedence: 20,
+			TrafficDescriptor: URSPTrafficDescriptorConfig{
+				DestinationIPv4:      "198.51.100.0/24",
+				Protocol:             "TCP",
+				DestinationPortRange: &PortRangeConfig{Low: 5000, High: 5999},
+			},
+			RouteSelectionDescriptors: []RouteSelectionDescriptorConfig{{DNN: "video"}},
+		},
+		{
+			Precedence:                255,
+			TrafficDescriptor:         URSPTrafficDescriptorConfig{MatchAll: true},
+			RouteSelectionDescriptors: []RouteSelectionDescriptorConfig{{DNN: "video"}},
+		},
+	}
+	require.NoError(t, cfg.Validate())
+}
+
+func TestURSPConfigRejectsInvalidTrafficDescriptors(t *testing.T) {
+	port := uint16(4000)
+	tests := []struct {
+		name string
+		td   URSPTrafficDescriptorConfig
+		want string
+	}{
+		{"invalid IPv4", URSPTrafficDescriptorConfig{DestinationIPv4: "999.1.1.1/32"}, "invalid destination IPv4"},
+		{"IPv6", URSPTrafficDescriptorConfig{DestinationIPv4: "2001:db8::/64"}, "invalid destination IPv4"},
+		{"host bits", URSPTrafficDescriptorConfig{DestinationIPv4: "198.51.100.20/24"}, "host bits"},
+		{"unsupported protocol", URSPTrafficDescriptorConfig{Protocol: "SCTP"}, "unsupported protocol"},
+		{"match all components", URSPTrafficDescriptorConfig{MatchAll: true, Protocol: "UDP"}, "match-all cannot be combined"},
+		{"port and range", URSPTrafficDescriptorConfig{DestinationPort: &port, DestinationPortRange: &PortRangeConfig{Low: 1, High: 2}}, "mutually exclusive"},
+		{"zero port", URSPTrafficDescriptorConfig{DestinationPort: new(uint16)}, "between 1 and 65535"},
+		{"reversed range", URSPTrafficDescriptorConfig{DestinationPortRange: &PortRangeConfig{Low: 5000, High: 4000}}, "low limit"},
+		{"single-value range", URSPTrafficDescriptorConfig{DestinationPortRange: &PortRangeConfig{Low: 5000, High: 5000}}, "low limit"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := validURSPConfig()
+			cfg.Rules[0].TrafficDescriptor = test.td
+			require.ErrorContains(t, cfg.Validate(), test.want)
+		})
+	}
+}
+
+func TestURSPConfigRejectsMatchAllBeforeSpecificRule(t *testing.T) {
+	cfg := validURSPConfig()
+	cfg.Rules[0].Precedence = 10
+	cfg.Rules = append(cfg.Rules, URSPRuleConfig{
+		Precedence:                20,
+		TrafficDescriptor:         URSPTrafficDescriptorConfig{Protocol: "TCP"},
+		RouteSelectionDescriptors: []RouteSelectionDescriptorConfig{{DNN: "video"}},
+	})
+	require.ErrorContains(t, cfg.Validate(), "must be lower priority")
 }
 
 func TestURSPConfigRejectsInvalidComponents(t *testing.T) {

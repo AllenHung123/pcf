@@ -65,6 +65,85 @@ func TestEncodeManageCommandRejectsReservedPTI(t *testing.T) {
 	require.EqualError(t, err, "PTI 0 is reserved")
 }
 
+func TestEncodeIPPortTrafficDescriptorsAndPrecedenceOrdering(t *testing.T) {
+	udpPort := uint16(4000)
+	tcpPort := uint16(5201)
+	rules := []factory.URSPRuleConfig{
+		{
+			Precedence:                255,
+			TrafficDescriptor:         factory.URSPTrafficDescriptorConfig{MatchAll: true},
+			RouteSelectionDescriptors: []factory.RouteSelectionDescriptorConfig{{Precedence: 10, DNN: "video"}},
+		},
+		{
+			Precedence: 20,
+			TrafficDescriptor: factory.URSPTrafficDescriptorConfig{
+				DestinationIPv4: "198.51.100.10/32", Protocol: "TCP", DestinationPort: &tcpPort,
+			},
+			RouteSelectionDescriptors: []factory.RouteSelectionDescriptorConfig{{Precedence: 10, DNN: "video"}},
+		},
+		{
+			Precedence: 10,
+			TrafficDescriptor: factory.URSPTrafficDescriptorConfig{
+				DestinationIPv4: "198.51.100.20/32", Protocol: "UDP", DestinationPort: &udpPort,
+			},
+			RouteSelectionDescriptors: []factory.RouteSelectionDescriptorConfig{{Precedence: 10, DNN: "lowlatency"}},
+		},
+	}
+
+	got, err := EncodeURSPRules(rules)
+	require.NoError(t, err)
+
+	// TS 24.526 5.2: IPv4 remote address (0x20), protocol (0x30), and
+	// single remote port (0x50), with the mask and port in network byte order.
+	wantFirstRule, err := hex.DecodeString(
+		"0025" + "0a" + "000e" +
+			"20c6336414ffffffff" + "3011" + "500fa0" +
+			"0012" + "0010" + "0a" + "000d" + "040b0a6c6f776c6174656e6379",
+	)
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(got, wantFirstRule), "rules must be encoded from highest to lowest precedence")
+
+	firstLen := int(got[0])<<8 | int(got[1])
+	second := got[2+firstLen:]
+	require.Equal(t, byte(20), second[2])
+	secondLen := int(second[0])<<8 | int(second[1])
+	third := second[2+secondLen:]
+	require.Equal(t, byte(255), third[2])
+	require.True(t, bytes.Contains(got, []byte{trafficDescriptorProtocol, 6}))
+	require.True(t, bytes.Contains(got, []byte{trafficDescriptorSingleRemotePort, 0x14, 0x51}))
+}
+
+func TestEncodeDestinationPortRange(t *testing.T) {
+	rules := []factory.URSPRuleConfig{{
+		Precedence: 1,
+		TrafficDescriptor: factory.URSPTrafficDescriptorConfig{
+			DestinationIPv4:      "203.0.113.0/24",
+			Protocol:             "UDP",
+			DestinationPortRange: &factory.PortRangeConfig{Low: 4000, High: 4010},
+		},
+		RouteSelectionDescriptors: []factory.RouteSelectionDescriptorConfig{{DNN: "video"}},
+	}}
+	got, err := EncodeURSPRules(rules)
+	require.NoError(t, err)
+	require.True(t, bytes.Contains(got, []byte{trafficDescriptorIPv4Remote, 203, 0, 113, 0, 255, 255, 255, 0}))
+	require.True(t, bytes.Contains(got, []byte{trafficDescriptorRemotePortRange, 0x0f, 0xa0, 0x0f, 0xaa}))
+}
+
+func TestEncodeRSDPrecedenceOrdering(t *testing.T) {
+	rules := []factory.URSPRuleConfig{{
+		TrafficDescriptor: factory.URSPTrafficDescriptorConfig{MatchAll: true},
+		RouteSelectionDescriptors: []factory.RouteSelectionDescriptorConfig{
+			{Precedence: 20, DNN: "video"},
+			{Precedence: 10, DNN: "lowlatency"},
+		},
+	}}
+	got, err := EncodeURSPRules(rules)
+	require.NoError(t, err)
+	// Rule header is 2-byte rule length, precedence, 2-byte TD length,
+	// one-byte match-all, and 2-byte RSD list length. The first RSD starts next.
+	require.Equal(t, byte(10), got[10])
+}
+
 func TestDecodeComplete(t *testing.T) {
 	rsp, err := DecodeResponse([]byte{0x2a, MessageTypeManageComplete})
 	require.NoError(t, err)

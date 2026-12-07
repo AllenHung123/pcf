@@ -6,6 +6,7 @@ package factory
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strconv"
@@ -196,7 +197,16 @@ type URSPRuleConfig struct {
 }
 
 type URSPTrafficDescriptorConfig struct {
-	MatchAll bool `yaml:"matchAll"`
+	MatchAll             bool             `yaml:"matchAll"`
+	DestinationIPv4      string           `yaml:"destinationIPv4,omitempty"`
+	Protocol             string           `yaml:"protocol,omitempty"`
+	DestinationPort      *uint16          `yaml:"destinationPort,omitempty"`
+	DestinationPortRange *PortRangeConfig `yaml:"destinationPortRange,omitempty"`
+}
+
+type PortRangeConfig struct {
+	Low  uint16 `yaml:"low"`
+	High uint16 `yaml:"high"`
 }
 
 type RouteSelectionDescriptorConfig struct {
@@ -237,17 +247,21 @@ func (c *URSPConfig) Validate() error {
 
 	rulePrecedence := make(map[uint8]struct{}, len(c.Rules))
 	matchAllCount := 0
+	matchAllPrecedence := uint8(0)
 	for i, rule := range c.Rules {
 		if _, exists := rulePrecedence[rule.Precedence]; exists {
 			return fmt.Errorf("duplicate URSP rule precedence %d", rule.Precedence)
 		}
 		rulePrecedence[rule.Precedence] = struct{}{}
-		if !rule.TrafficDescriptor.MatchAll {
-			return fmt.Errorf("URSP rule %d has no supported traffic descriptor", i)
+		if err := rule.TrafficDescriptor.validate(); err != nil {
+			return fmt.Errorf("URSP rule %d traffic descriptor: %w", i, err)
 		}
-		matchAllCount++
-		if matchAllCount > 1 {
-			return fmt.Errorf("URSP contains more than one match-all traffic descriptor")
+		if rule.TrafficDescriptor.MatchAll {
+			matchAllCount++
+			matchAllPrecedence = rule.Precedence
+			if matchAllCount > 1 {
+				return fmt.Errorf("URSP contains more than one match-all traffic descriptor")
+			}
 		}
 		if len(rule.RouteSelectionDescriptors) == 0 {
 			return fmt.Errorf("URSP rule %d has no route selection descriptor", i)
@@ -262,6 +276,63 @@ func (c *URSPConfig) Validate() error {
 			if err := rsd.validate(); err != nil {
 				return fmt.Errorf("URSP rule %d route selection descriptor %d: %w", i, j, err)
 			}
+		}
+	}
+	if matchAllCount == 1 {
+		for i, rule := range c.Rules {
+			if !rule.TrafficDescriptor.MatchAll && rule.Precedence >= matchAllPrecedence {
+				return fmt.Errorf("URSP match-all rule precedence %d must be lower priority than rule %d precedence %d",
+					matchAllPrecedence, i, rule.Precedence)
+			}
+		}
+	}
+	return nil
+}
+
+func (t URSPTrafficDescriptorConfig) validate() error {
+	hasIPv4 := t.DestinationIPv4 != ""
+	hasProtocol := t.Protocol != ""
+	hasPort := t.DestinationPort != nil
+	hasPortRange := t.DestinationPortRange != nil
+	hasIPDescriptor := hasIPv4 || hasProtocol || hasPort || hasPortRange
+
+	if t.MatchAll {
+		if hasIPDescriptor {
+			return fmt.Errorf("match-all cannot be combined with IP, protocol, or port components")
+		}
+		return nil
+	}
+	if !hasIPDescriptor {
+		return fmt.Errorf("no supported traffic descriptor component is configured")
+	}
+	if hasIPv4 {
+		ip, network, err := net.ParseCIDR(t.DestinationIPv4)
+		if err != nil || ip.To4() == nil {
+			return fmt.Errorf("invalid destination IPv4 prefix %q", t.DestinationIPv4)
+		}
+		if !ip.Equal(network.IP) {
+			return fmt.Errorf("destination IPv4 prefix %q has host bits set", t.DestinationIPv4)
+		}
+	}
+	if hasProtocol {
+		switch strings.ToUpper(t.Protocol) {
+		case "TCP", "UDP":
+		default:
+			return fmt.Errorf("unsupported protocol %q: only TCP and UDP are supported", t.Protocol)
+		}
+	}
+	if hasPort && hasPortRange {
+		return fmt.Errorf("destinationPort and destinationPortRange are mutually exclusive")
+	}
+	if hasPort && *t.DestinationPort == 0 {
+		return fmt.Errorf("destination port must be between 1 and 65535")
+	}
+	if hasPortRange {
+		if t.DestinationPortRange.Low == 0 || t.DestinationPortRange.High == 0 {
+			return fmt.Errorf("destination port range limits must be between 1 and 65535")
+		}
+		if t.DestinationPortRange.Low >= t.DestinationPortRange.High {
+			return fmt.Errorf("destination port range low limit must be less than high limit")
 		}
 	}
 	return nil

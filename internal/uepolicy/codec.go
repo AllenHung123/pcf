@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"net"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -18,12 +20,16 @@ const (
 	MessageTypeManageComplete byte = 0x02
 	MessageTypeManageReject   byte = 0x03
 
-	trafficDescriptorMatchAll byte = 0x01
-	rsdComponentSSCMode       byte = 0x01
-	rsdComponentSNSSAI        byte = 0x02
-	rsdComponentDNN           byte = 0x04
-	rsdComponentPDUSession    byte = 0x08
-	policyPartTypeURSP        byte = 0x01
+	trafficDescriptorMatchAll         byte = 0x01
+	trafficDescriptorIPv4Remote       byte = 0x20
+	trafficDescriptorProtocol         byte = 0x30
+	trafficDescriptorSingleRemotePort byte = 0x50
+	trafficDescriptorRemotePortRange  byte = 0x51
+	rsdComponentSSCMode               byte = 0x01
+	rsdComponentSNSSAI                byte = 0x02
+	rsdComponentDNN                   byte = 0x04
+	rsdComponentPDUSession            byte = 0x08
+	policyPartTypeURSP                byte = 0x01
 )
 
 type ManagementResult struct {
@@ -86,15 +92,23 @@ func EncodeManageCommand(pti byte, cfg factory.URSPConfig) ([]byte, error) {
 // EncodeURSPRules encodes TS 24.526 section 5.2 URSP rule contents (without
 // the UE policy part length and type fields).
 func EncodeURSPRules(rules []factory.URSPRuleConfig) ([]byte, error) {
+	orderedRules := append([]factory.URSPRuleConfig(nil), rules...)
+	sort.SliceStable(orderedRules, func(i, j int) bool {
+		return orderedRules[i].Precedence < orderedRules[j].Precedence
+	})
 	var out []byte
-	for i, rule := range rules {
-		td := []byte{trafficDescriptorMatchAll}
-		if !rule.TrafficDescriptor.MatchAll {
-			return nil, fmt.Errorf("rule %d has no supported traffic descriptor", i)
+	for i, rule := range orderedRules {
+		td, err := encodeTrafficDescriptor(rule.TrafficDescriptor)
+		if err != nil {
+			return nil, fmt.Errorf("rule %d traffic descriptor: %w", i, err)
 		}
 
+		orderedRSDs := append([]factory.RouteSelectionDescriptorConfig(nil), rule.RouteSelectionDescriptors...)
+		sort.SliceStable(orderedRSDs, func(i, j int) bool {
+			return orderedRSDs[i].Precedence < orderedRSDs[j].Precedence
+		})
 		var rsdList []byte
-		for j, rsd := range rule.RouteSelectionDescriptors {
+		for j, rsd := range orderedRSDs {
 			encoded, err := encodeRSD(rsd)
 			if err != nil {
 				return nil, fmt.Errorf("rule %d RSD %d: %w", i, j, err)
@@ -118,6 +132,64 @@ func EncodeURSPRules(rules []factory.URSPRuleConfig) ([]byte, error) {
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("at least one URSP rule is required")
+	}
+	return out, nil
+}
+
+func encodeTrafficDescriptor(td factory.URSPTrafficDescriptorConfig) ([]byte, error) {
+	if td.MatchAll {
+		if td.DestinationIPv4 != "" || td.Protocol != "" || td.DestinationPort != nil || td.DestinationPortRange != nil {
+			return nil, fmt.Errorf("match-all cannot be combined with IP, protocol, or port components")
+		}
+		return []byte{trafficDescriptorMatchAll}, nil
+	}
+	if td.DestinationPort != nil && td.DestinationPortRange != nil {
+		return nil, fmt.Errorf("destinationPort and destinationPortRange are mutually exclusive")
+	}
+
+	var out []byte
+	if td.DestinationIPv4 != "" {
+		ip, network, err := net.ParseCIDR(td.DestinationIPv4)
+		if err != nil || ip.To4() == nil {
+			return nil, fmt.Errorf("invalid destination IPv4 prefix %q", td.DestinationIPv4)
+		}
+		if !ip.Equal(network.IP) {
+			return nil, fmt.Errorf("destination IPv4 prefix %q has host bits set", td.DestinationIPv4)
+		}
+		out = append(out, trafficDescriptorIPv4Remote)
+		out = append(out, ip.To4()...)
+		out = append(out, network.Mask...)
+	}
+	if td.Protocol != "" {
+		var protocol byte
+		switch strings.ToUpper(td.Protocol) {
+		case "TCP":
+			protocol = 6
+		case "UDP":
+			protocol = 17
+		default:
+			return nil, fmt.Errorf("unsupported protocol %q", td.Protocol)
+		}
+		out = append(out, trafficDescriptorProtocol, protocol)
+	}
+	if td.DestinationPort != nil {
+		if *td.DestinationPort == 0 {
+			return nil, fmt.Errorf("destination port must be between 1 and 65535")
+		}
+		out = append(out, trafficDescriptorSingleRemotePort)
+		out = append(out, uint16Bytes(int(*td.DestinationPort))...)
+	}
+	if td.DestinationPortRange != nil {
+		portRange := td.DestinationPortRange
+		if portRange.Low == 0 || portRange.Low >= portRange.High {
+			return nil, fmt.Errorf("invalid destination port range %d-%d", portRange.Low, portRange.High)
+		}
+		out = append(out, trafficDescriptorRemotePortRange)
+		out = append(out, uint16Bytes(int(portRange.Low))...)
+		out = append(out, uint16Bytes(int(portRange.High))...)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no supported traffic descriptor component is configured")
 	}
 	return out, nil
 }
