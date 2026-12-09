@@ -126,9 +126,16 @@ func TestUEPolicyMetricsCountTransferFailureNotification(t *testing.T) {
 	m := newUEPolicyMetrics(t, p)
 	p.StartUEPolicyDelivery(a.ID)
 	tx, _ := a.TransactionSnapshot()
+	// The fixture AMF answers 200 N1_N2_TRANSFER_INITIATED and the openapi client
+	// reads Location only from a 202, so no transfer URI is recorded. Record the
+	// one an AMF still paging the UE (202 ATTEMPTING_TO_REACH_UE) would return.
+	uri := amf.server.URL + "/messages/1"
+	require.True(t, a.SetTransferURI(tx.PTI, uri))
 	p.HandleUEPolicyTransferFailure(a.ID, tx.Generation, models.Amf_Comm_N1N2MsgTxfrFailureNotification{
-		N1n2MsgDataUri: amf.server.URL + "/messages/1", Cause: "UE_NOT_RESPONDING",
+		N1n2MsgDataUri: uri, Cause: "UE_NOT_RESPONDING",
 	})
+	active, _ := a.TransactionSnapshot()
+	require.Nil(t, active, "the notification ends the transaction")
 	require.Equal(t, 1.0, m.delivery("failed"))
 	require.Zero(t, m.retry("awaiting_connectivity"), "no CON_STATE_CH was negotiated")
 }
