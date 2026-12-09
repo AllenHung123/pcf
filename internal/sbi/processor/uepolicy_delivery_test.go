@@ -83,7 +83,9 @@ func newPolicyAMF(t *testing.T) *policyAMF {
 			m.subscriptions.Add(1)
 			if m.subscribeFail.Load() {
 				w.WriteHeader(500)
-				io.WriteString(w, `{"status":500,"cause":"SYSTEM_FAILURE"}`)
+				if _, err := io.WriteString(w, `{"status":500,"cause":"SYSTEM_FAILURE"}`); err != nil {
+					t.Error(err)
+				}
 				return
 			}
 			var body models.Amf_Comm_UeN1N2InfoSubscriptionCreateData
@@ -135,7 +137,10 @@ func newPolicyAMF(t *testing.T) *policyAMF {
 			m.mu.Unlock()
 			if m.reject.Load() && m.noErrInfo.Load() {
 				w.WriteHeader(409)
-				io.WriteString(w, `{"error":{"status":409,"cause":"TEMPORARY_REJECT_REGISTRATION_ONGOING"}}`)
+				problem := `{"error":{"status":409,"cause":"TEMPORARY_REJECT_REGISTRATION_ONGOING"}}`
+				if _, err := io.WriteString(w, problem); err != nil {
+					t.Error(err)
+				}
 			} else if m.reject.Load() {
 				w.WriteHeader(409)
 				fmt.Fprintf(w, `{"error":{"status":409,"cause":"TEMPORARY_REJECT_REGISTRATION_ONGOING"},"errInfo":{"retryAfter":%d}}`, m.retrySeconds.Load())

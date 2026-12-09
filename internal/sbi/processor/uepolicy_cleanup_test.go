@@ -18,7 +18,8 @@ func TestUEPolicyUnknownSubscriptionOutcomeHasAnExit(t *testing.T) {
 	require.EqualValues(t, 1, amf.subscriptions.Load())
 	require.Zero(t, amf.transfers.Load())
 	require.True(t, a.SubscriptionUncertain())
-	_, subscriptionID, _, _ := a.AMFSubscription()
+	amfURI, subscriptionID, _, _ := a.AMFSubscription()
+	require.NotEmpty(t, amfURI, "the AMF URI is kept for the Delete warning")
 	require.Empty(t, subscriptionID)
 
 	// TS 29.525 4.2.5: the PCF deletes the association (204). There is no
@@ -66,7 +67,8 @@ func TestUEPolicyUnknownSubscriptionOutcomeIsResolvedByALaterSubscription(t *tes
 	require.EqualValues(t, 2, amf.subscriptions.Load())
 	require.EqualValues(t, 1, amf.transfers.Load())
 	require.False(t, a.SubscriptionUncertain())
-	_, subscriptionID, _, _ := a.AMFSubscription()
+	amfURI, subscriptionID, _, _ := a.AMFSubscription()
+	require.NotEmpty(t, amfURI)
 	require.Equal(t, "sub-1", subscriptionID)
 	require.Nil(t, p.DeleteUEPolicyAssociation(a.ID))
 	require.EqualValues(t, 1, amf.unsubscribes.Load())
