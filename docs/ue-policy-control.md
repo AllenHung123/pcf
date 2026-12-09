@@ -74,6 +74,10 @@ component.
 retransmits the saved command on expiries one through four and aborts on the
 fifth expiry.
 
+`temporaryRejectRetry` (optional, default `2s`) is the interval before the PCF
+retries a transfer that the AMF rejected with a temporary 409 cause but without
+`retryAfter`.
+
 ## Runtime contract
 
 - Create, Read, Update and Delete use the dedicated UE policy association
@@ -83,11 +87,14 @@ fifth expiry.
 - Create persists and returns the association before delivery begins. Delivery
   then discovers the serving AMF, creates one UPDP N1 subscription, creates the
   transaction before transfer, and sends a multipart N1N2 Message Transfer.
-- If AMF rejects the transfer because registration or handover is ongoing, the
-  association and subscription remain. The PCF retries only after an AMF
-  `retryAfter` timer or a negotiated `CON_STATE_CH` notification reporting
-  `CONNECTED`; delivery attempts are capped at five. Without either trigger,
-  the failed delivery is observable but is not left pending; a later UE policy
+- If AMF rejects the transfer because registration or handover is ongoing
+  (409 `TEMPORARY_REJECT_REGISTRATION_ONGOING`,
+  `TEMPORARY_REJECT_HANDOVER_ONGOING` or `HIGHER_PRIORITY_REQUEST_ONGOING`),
+  the association and subscription remain. The PCF retries after the AMF
+  `retryAfter` timer when one is given, or after a negotiated `CON_STATE_CH`
+  notification reporting `CONNECTED`. When the AMF gives neither (`retryAfter`
+  is optional in TS 29.518), the PCF retries after `ursp.temporaryRejectRetry`
+  (default 2 seconds). Delivery attempts are capped at five; a later UE policy
   request can start a new bounded procedure.
 - N1 replies use
   `/npcf-callback/v1/ue-policy/{associationId}/n1-message-notify`.

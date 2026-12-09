@@ -307,7 +307,14 @@ func (p *Processor) transferUEPolicyCommand(
 				} else if association.HasConnectivityTrigger() {
 					association.SetDeliveryError(problem.Cause, true)
 				} else {
-					association.SetDeliveryError(problem.Cause+": no retryAfter or negotiated connectivity trigger", false)
+					// retryAfter is optional (TS 29.518 6.1.6.2.32) and without a
+					// negotiated CON_STATE_CH nothing else will restart delivery.
+					// Retry after a local interval, like the SMF's locally
+					// configured guard timer for a temporarily rejected transfer
+					// (TS 23.502 4.2.3.3); ScheduleDelivery keeps the five-attempt cap.
+					delay = config.TemporaryRejectRetryDuration()
+					association.SetDeliveryError(problem.Cause+": no retryAfter, retrying after "+delay.String(), true)
+					association.ScheduleDelivery(delay, func() { p.StartUEPolicyDelivery(association.ID) })
 				}
 			}
 			return problem

@@ -59,6 +59,7 @@ type policyAMF struct {
 	unsubscribes    atomic.Int32
 	reject          atomic.Bool
 	retrySeconds    atomic.Int32
+	noErrInfo       atomic.Bool // 409 without the optional errInfo (no retryAfter at all)
 	deleteStatus    atomic.Int32
 	deleteEntered   chan struct{}
 	deleteRelease   chan struct{}
@@ -126,7 +127,10 @@ func newPolicyAMF(t *testing.T) *policyAMF {
 			m.commands = append(m.commands, append([]byte(nil), body.BinaryDataN1Message.Content...))
 			m.failureCallback = body.JsonData.N1n2FailureTxfNotifURI
 			m.mu.Unlock()
-			if m.reject.Load() {
+			if m.reject.Load() && m.noErrInfo.Load() {
+				w.WriteHeader(409)
+				io.WriteString(w, `{"error":{"status":409,"cause":"TEMPORARY_REJECT_REGISTRATION_ONGOING"}}`)
+			} else if m.reject.Load() {
 				w.WriteHeader(409)
 				fmt.Fprintf(w, `{"error":{"status":409,"cause":"TEMPORARY_REJECT_REGISTRATION_ONGOING"},"errInfo":{"retryAfter":%d}}`, m.retrySeconds.Load())
 			} else {
@@ -185,11 +189,12 @@ func TestUEPolicyRegistrationDeferralReusesAssociationAndSubscription(t *testing
 	amf.reject.Store(true)
 	p.StartUEPolicyDelivery(a.ID)
 	pending, attempts, detail := a.DeliveryState()
-	require.False(t, pending)
+	require.True(t, pending, "a 409 without retryAfter is retried after the default interval")
 	require.EqualValues(t, 1, attempts)
 	require.Contains(t, detail, "REGISTRATION_ONGOING")
 	require.Contains(t, detail, "no retryAfter")
-	require.Zero(t, clock.count(), "no arbitrary retry or T3501 on rejected transport")
+	require.Equal(t, 1, clock.count(), "one deferred retry, no T3501 on rejected transport")
+	require.Equal(t, factory.DefaultTemporaryRejectRetry, clock.last(t).delay)
 	active, old := a.TransactionSnapshot()
 	require.Nil(t, active)
 	require.Equal(t, pcf_context.UEPolicyTransactionFailed, old.Status)
