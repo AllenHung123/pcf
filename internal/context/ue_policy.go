@@ -14,6 +14,15 @@ import (
 
 var ErrNoUEPolicyPTI = errors.New("no PTI is available in this association")
 
+// PTI range of PCF-initiated UE policy delivery procedures. TS 24.501
+// V17.15.0 D.1.2: "When the UE initiates a procedure, the UE shall use a PTI
+// value in range between 01H and 77H. When the PCF initiates a procedure, the
+// PCF shall use a PTI value in range between 80H and FEH."
+const (
+	UEPolicyPTIFirst byte = 0x80
+	UEPolicyPTILast  byte = 0xFE
+)
+
 // UEPolicyTimer permits deterministic expiry tests without sleeping.
 type UEPolicyTimer interface{ Stop() bool }
 type UEPolicyTimerFactory func(time.Duration, func()) UEPolicyTimer
@@ -147,7 +156,7 @@ func (c *PCFContext) NewUEPolicyAssociation(
 		CreatedAt:   now,
 		UpdatedAt:   now,
 		ptiCooldown: make(map[byte]time.Time),
-		nextPTI:     1,
+		nextPTI:     UEPolicyPTIFirst,
 		usedPTI:     make(map[byte]bool),
 	}
 	c.UEPolicyAssociationPool.Store(association.ID, association)
@@ -183,11 +192,13 @@ func (a *UEPolicyAssociation) BeginTransaction(
 	now := time.Now()
 	// PTI is the only wire correlation within an association. Never reuse it
 	// in that association; a recreated association has a distinct callback ID.
+	// Allocation cycles through 80H-FEH (TS 24.501 D.1.2) and skips used values,
+	// so an association can run at most 127 procedures.
 	var pti byte
-	for i := 0; i < 254; i++ {
+	for i := 0; i <= int(UEPolicyPTILast-UEPolicyPTIFirst); i++ {
 		pti = a.nextPTI
-		if pti == 0 || pti == 255 {
-			pti = 1
+		if pti < UEPolicyPTIFirst || pti > UEPolicyPTILast {
+			pti = UEPolicyPTIFirst
 		}
 		a.nextPTI = pti + 1
 		if !a.usedPTI[pti] {

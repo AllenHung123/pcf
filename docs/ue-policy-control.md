@@ -106,7 +106,11 @@ retries a transfer that the AMF rejected with a temporary 409 cause but without
 - Delete first retires local delivery and stops timers. A successful unsubscribe
   or AMF 404 completes cleanup. Other failures retain observable compensation
   state so a repeated Delete can retry the unsubscribe.
-- PTIs are never reused within an association. Association generations, timer
+- PCF-initiated procedures use PTI values 80H-FEH (TS 24.501 D.1.2; 01H-77H
+  belong to the UE), allocated in order and never reused within an
+  association, so one association can run at most 127 procedures; after that a
+  new procedure needs the association to be deleted and created again.
+  Association generations, timer
   generations, subscription IDs, transfer URIs and transaction callback values
   reject delayed notifications from earlier work.
 - TS 29.500 does not use OAuth access tokens for notification callbacks.

@@ -111,8 +111,9 @@ func TestUEPolicyPTINeverReusedWithinAssociation(t *testing.T) {
 	req := models.Pcf_UEPolCtrl_PolicyAssociationRequest{Supi: "imsi-1"}
 	a := ctx.NewUEPolicyAssociation(req, "0")
 	old := beginPolicyTest(t, a)
+	require.Equal(t, UEPolicyPTIFirst, old.PTI)
 	require.True(t, a.FinishTransaction(old.PTI, UEPolicyTransactionComplete, nil, "", 0))
-	for i := 2; i <= 254; i++ {
+	for i := int(UEPolicyPTIFirst) + 1; i <= int(UEPolicyPTILast); i++ {
 		tx := beginPolicyTest(t, a)
 		require.Equal(t, byte(i), tx.PTI)
 		require.False(t, a.FinishTransaction(old.PTI, UEPolicyTransactionComplete, nil, "", 0))
