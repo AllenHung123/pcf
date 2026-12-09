@@ -13,6 +13,7 @@ import (
 	"github.com/free5gc/openapi"
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/logger"
+	"github.com/free5gc/pcf/internal/metrics/business"
 	"github.com/free5gc/pcf/internal/sbi"
 	"github.com/free5gc/pcf/internal/sbi/consumer"
 	"github.com/free5gc/pcf/internal/sbi/processor"
@@ -82,6 +83,10 @@ func NewApp(
 
 	features := map[utils.MetricTypeEnabled]bool{utils.SBI: true}
 	customMetrics := make(map[utils.MetricTypeEnabled][]prometheus.Collector)
+	// UE policy business metrics: association gauge, delivery results and
+	// retries (free5gc_pcf_business_ue_policy_*).
+	customMetrics[business.UE_POLICY_METRICS] = business.GetUEPolicyMetrics(
+		cfg.GetMetricsNamespace(), pcf.pcfCtx.CountUEPolicyAssociations)
 	if cfg.AreMetricsEnabled() {
 		if pcf.metricsServer, err = metrics.NewServer(
 			getInitMetrics(cfg, features, customMetrics), tlsKeyLogPath, logger.InitLog, cfg.GetIdleTimeout(),

@@ -3,14 +3,16 @@ package processor
 import (
 	"errors"
 	"fmt"
-	"github.com/free5gc/pcf/internal/logger"
-	"github.com/free5gc/pcf/internal/sbi/consumer"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/logger"
+	"github.com/free5gc/pcf/internal/metrics/business"
+	"github.com/free5gc/pcf/internal/sbi/consumer"
 	"github.com/free5gc/pcf/internal/uepolicy"
 	"github.com/free5gc/pcf/pkg/factory"
 )
@@ -124,14 +126,21 @@ func (p *Processor) StartUEPolicyDelivery(id string) {
 	request := association.PolicyAssociation().Request
 	if request.AccessType != "" && request.AccessType != models.AccessType_3_GPP_ACCESS {
 		association.SetDeliveryError("fixed URSP delivery supports 3GPP access only", false)
+		logger.CallbackLog.Infof("UE policy association %s (SUPI %s): URSP not delivered: access type %s, "+
+			"only 3GPP access is supported", id, request.Supi, request.AccessType)
 		return
 	}
 	if request.ServingPlmn != nil && (request.ServingPlmn.Mcc != config.PlmnID.MCC || request.ServingPlmn.Mnc != config.PlmnID.MNC || request.ServingPlmn.Nid != "") {
 		association.SetDeliveryError("fixed URSP PLMN differs from serving PLMN or SNPN is unsupported", false)
+		logger.CallbackLog.Infof("UE policy association %s (SUPI %s): URSP not delivered: serving PLMN %s/%s "+
+			"(NID %q) differs from ursp.plmnId %s/%s or is an SNPN", id, request.Supi,
+			request.ServingPlmn.Mcc, request.ServingPlmn.Mnc, request.ServingPlmn.Nid, config.PlmnID.MCC, config.PlmnID.MNC)
 		return
 	}
 	if association.IsRoaming() {
 		association.SetDeliveryError("fixed URSP supports non-roaming associations only", false)
+		logger.CallbackLog.Infof("UE policy association %s (SUPI %s): URSP not delivered: roaming association "+
+			"(hPcfId %s), only non-roaming is supported", id, request.Supi, request.HPcfId)
 		return
 	}
 	if problem := p.initializeUEPolicyDelivery(association, *config); problem != nil {
@@ -298,14 +307,24 @@ func (p *Processor) transferUEPolicyCommand(
 		if !association.FinishTransaction(pti, pcf_context.UEPolicyTransactionFailed, nil, err.Error(), config.T3501Duration()) {
 			return nil
 		}
+		business.IncUEPolicyDelivery(business.RESULT_FAILED)
+		logger.CallbackLog.Infof("UE policy association %s (SUPI %s): N1N2MessageTransfer for PTI %d failed: %v",
+			association.ID, supi, pti, err)
 		if problem != nil {
 			if temporaryUEPolicyTransferCause(problem.Cause) {
 				delay := consumer.UEPolicyRetryAfter(err)
 				if delay > 0 {
 					association.SetDeliveryError(problem.Cause, true)
-					association.ScheduleDelivery(delay, func() { p.StartUEPolicyDelivery(association.ID) })
+					if association.ScheduleDelivery(delay, func() { p.StartUEPolicyDelivery(association.ID) }) {
+						business.IncUEPolicyRetry(business.REASON_RETRY_AFTER)
+						logger.CallbackLog.Infof("UE policy association %s: AMF %s, retrying in %s (AMF retryAfter)",
+							association.ID, problem.Cause, delay)
+					}
 				} else if association.HasConnectivityTrigger() {
 					association.SetDeliveryError(problem.Cause, true)
+					business.IncUEPolicyRetry(business.REASON_AWAITING_CONNECTIVITY)
+					logger.CallbackLog.Infof("UE policy association %s: AMF %s, waiting for CON_STATE_CH CONNECTED",
+						association.ID, problem.Cause)
 				} else {
 					association.SetDeliveryError(problem.Cause+": no retryAfter or negotiated connectivity trigger", false)
 				}
@@ -316,7 +335,10 @@ func (p *Processor) transferUEPolicyCommand(
 	}
 	if !successfulTransferCause(cause) {
 		detail := "AMF did not accept UE policy transfer: " + string(cause)
-		association.FinishTransaction(pti, pcf_context.UEPolicyTransactionFailed, nil, detail, config.T3501Duration())
+		if association.FinishTransaction(pti, pcf_context.UEPolicyTransactionFailed, nil, detail, config.T3501Duration()) {
+			business.IncUEPolicyDelivery(business.RESULT_FAILED)
+			logger.CallbackLog.Infof("UE policy association %s (SUPI %s): PTI %d: %s", association.ID, supi, pti, detail)
+		}
 		return uePolicyProblem(http.StatusServiceUnavailable, "UE_POLICY_TRANSFER_NOT_ACCEPTED", detail)
 	}
 	duration := config.T3501Duration()
@@ -347,10 +369,25 @@ func (p *Processor) handleT3501Expiry(
 	if !ok || association.Generation != generation {
 		return
 	}
-	command, retransmit, _ := association.ExpireT3501(pti, config.T3501Duration())
+	command, retransmit, aborted := association.ExpireT3501(pti, config.T3501Duration())
+	_, _, supi, _ := association.AMFSubscription()
+	if aborted {
+		// TS 24.501 D.2.1.5 a): on the fifth expiry the PCF aborts the procedure.
+		business.IncUEPolicyDelivery(business.RESULT_TIMED_OUT)
+		logger.CallbackLog.Infof("UE policy association %s (SUPI %s): T3501 expired the fifth time for PTI %d, "+
+			"procedure aborted without MANAGE UE POLICY COMPLETE", id, supi, pti)
+		return
+	}
 	if !retransmit {
 		return
 	}
+	retries := uint8(0)
+	if active, _ := association.TransactionSnapshot(); active != nil {
+		retries = active.RetryCount
+	}
+	business.IncUEPolicyRetry(business.REASON_T3501_EXPIRY)
+	logger.CallbackLog.Infof("UE policy association %s (SUPI %s): T3501 expired for PTI %d, "+
+		"retransmitting MANAGE UE POLICY COMMAND (%d/4)", id, supi, pti, retries)
 	_ = p.transferUEPolicyCommand(association, pti, command, config)
 }
 
@@ -364,6 +401,8 @@ func (p *Processor) HandleUEPolicyN1Response(id, subscriptionID string, payload 
 	}
 	response, err := uepolicy.DecodeResponse(payload)
 	if err != nil {
+		logger.CallbackLog.Warnf("UE policy association %s: cannot decode UE policy delivery message %x: %v",
+			id, payload, err)
 		return err
 	}
 	duration := factory.DefaultT3501
@@ -389,8 +428,32 @@ func (p *Processor) HandleUEPolicyN1Response(id, subscriptionID string, payload 
 			})
 		}
 	}
-	association.FinishTransaction(response.PTI, status, failed, "", duration)
+	if association.FinishTransaction(response.PTI, status, failed, "", duration) {
+		business.IncUEPolicyDelivery(business.ResultOf(string(status)))
+		_, _, supi, _ := association.AMFSubscription()
+		if status == pcf_context.UEPolicyTransactionComplete {
+			logger.CallbackLog.Infof("UE policy association %s (SUPI %s): MANAGE UE POLICY COMPLETE received for PTI %d",
+				id, supi, response.PTI)
+		} else {
+			logger.CallbackLog.Infof("UE policy association %s (SUPI %s): MANAGE UE POLICY COMMAND REJECT received "+
+				"for PTI %d: %s", id, supi, response.PTI, formatUEPolicyResults(failed))
+		}
+	}
 	return nil
+}
+
+// formatUEPolicyResults prints the UE policy section management result
+// (TS 24.501 D.6.3) as UPSC, failed instruction order and cause value.
+func formatUEPolicyResults(results []pcf_context.UEPolicyInstructionResult) string {
+	if len(results) == 0 {
+		return "no failed instruction"
+	}
+	parts := make([]string, 0, len(results))
+	for _, result := range results {
+		parts = append(parts, fmt.Sprintf("UPSC %d instruction %d cause #%d",
+			result.UPSC, result.FailedInstructionOrder, result.Cause))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func (p *Processor) HandleUEPolicyTransferFailure(
@@ -408,11 +471,15 @@ func (p *Processor) HandleUEPolicyTransferFailure(
 	}
 	if association.FinishTransferFailure(generation, notification.N1n2MsgDataUri,
 		string(notification.Cause), duration) {
+		business.IncUEPolicyDelivery(business.RESULT_FAILED)
+		logger.CallbackLog.Infof("UE policy association %s: AMF reported N1N2 transfer failure %s",
+			id, notification.Cause)
 		switch notification.Cause {
 		case models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_RESPONDING,
 			models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_REACHABLE_FOR_SESSION:
 			if association.HasConnectivityTrigger() {
 				association.SetDeliveryError(string(notification.Cause), true)
+				business.IncUEPolicyRetry(business.REASON_AWAITING_CONNECTIVITY)
 			} else {
 				association.SetDeliveryError(string(notification.Cause)+": no negotiated connectivity trigger", false)
 			}

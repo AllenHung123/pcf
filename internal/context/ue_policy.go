@@ -564,11 +564,13 @@ func (a *UEPolicyAssociation) ClaimDelivery() bool {
 	return true
 }
 
-func (a *UEPolicyAssociation) ScheduleDelivery(delay time.Duration, retry func()) {
+// ScheduleDelivery arms a deferred delivery attempt. It reports whether a
+// retry was actually scheduled (false once five attempts were used).
+func (a *UEPolicyAssociation) ScheduleDelivery(delay time.Duration, retry func()) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.deleted || !a.deliveryPending || a.deliveryAttempts >= 5 || delay <= 0 {
-		return
+		return false
 	}
 	a.deliveryGeneration++
 	gen := a.deliveryGeneration
@@ -584,6 +586,7 @@ func (a *UEPolicyAssociation) ScheduleDelivery(delay time.Duration, retry func()
 			retry()
 		}
 	})
+	return true
 }
 
 // Retire removes the live association first, but keeps compensation metadata
