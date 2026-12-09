@@ -104,6 +104,10 @@ func (a *UEPolicyAssociation) SetAMFSubscription(amfURI, location, id string) {
 	a.AMFURI = amfURI
 	a.SubscriptionURI = location
 	a.SubscriptionID = id
+	if id != "" {
+		// A known subscription ID resolves an earlier unknown outcome.
+		a.subscriptionUncertain = false
+	}
 	a.UpdatedAt = time.Now()
 }
 
@@ -125,6 +129,11 @@ func (c *PCFContext) NewUEPolicyAssociation(
 ) *UEPolicyAssociation {
 	c.uePolicyAssociationMu.Lock()
 	defer c.uePolicyAssociationMu.Unlock()
+	// Only a live association of the same SUPI is reused. A deleted one that
+	// still waits for AMF unsubscribe compensation (UEPolicyCleanupPool) does
+	// not block a new association: the compensation stays addressable by its
+	// own ID, and notifications for its subscription reach a removed ID and
+	// are acknowledged as stale.
 	var existing *UEPolicyAssociation
 	c.UEPolicyAssociationPool.Range(func(_, value any) bool {
 		candidate := value.(*UEPolicyAssociation)
@@ -134,16 +143,6 @@ func (c *PCFContext) NewUEPolicyAssociation(
 		}
 		return true
 	})
-	if existing == nil {
-		c.UEPolicyCleanupPool.Range(func(_, value any) bool {
-			candidate := value.(*UEPolicyAssociation)
-			if candidate.PolicyAssociation().Request.Supi == req.Supi {
-				existing = candidate
-				return false
-			}
-			return true
-		})
-	}
 	if existing != nil {
 		return existing
 	}

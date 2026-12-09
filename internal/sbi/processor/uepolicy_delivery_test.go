@@ -59,6 +59,7 @@ type policyAMF struct {
 	unsubscribes    atomic.Int32
 	reject          atomic.Bool
 	retrySeconds    atomic.Int32
+	subscribeFail   atomic.Bool // N1N2MessageSubscribe answers 500 without an ID
 	noErrInfo       atomic.Bool // 409 without the optional errInfo (no retryAfter at all)
 	deleteStatus    atomic.Int32
 	deleteEntered   chan struct{}
@@ -80,6 +81,11 @@ func newPolicyAMF(t *testing.T) *policyAMF {
 			fmt.Fprintf(w, `{"nfInstances":[{"nfInstanceId":"00000000-0000-4000-8000-000000000001","nfType":"AMF","nfStatus":"REGISTERED","nfServices":[{"serviceInstanceId":"comm","serviceName":"namf-comm","nfServiceStatus":"REGISTERED","scheme":"http","apiPrefix":%q}]}]}`, m.server.URL)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/subscriptions"):
 			m.subscriptions.Add(1)
+			if m.subscribeFail.Load() {
+				w.WriteHeader(500)
+				io.WriteString(w, `{"status":500,"cause":"SYSTEM_FAILURE"}`)
+				return
+			}
 			var body models.Amf_Comm_UeN1N2InfoSubscriptionCreateData
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
@@ -343,8 +349,13 @@ func TestUEPolicyDeleteFailureRetainsCompensationWithoutLiveTransaction(t *testi
 				require.True(t, pending)
 				_, _, detail := a.DeliveryState()
 				require.Contains(t, detail, "unsubscribe pending")
-				_, _, createProblem := p.CreateUEPolicyAssociation(validUEPolicyRequest())
-				require.Equal(t, "AMF_CLEANUP_PENDING", createProblem.Cause)
+				// The pending compensation no longer blocks a new association.
+				fresh, _, createProblem := p.CreateUEPolicyAssociation(validUEPolicyRequest())
+				require.Nil(t, createProblem)
+				require.NotEqual(t, a.ID, fresh.ID)
+				_, pending = p.Context().UEPolicyCleanup(a.ID)
+				require.True(t, pending, "the old compensation stays addressable by its ID")
+				t.Cleanup(func() { _ = p.DeleteUEPolicyAssociation(fresh.ID) })
 				amf.deleteStatus.Store(204)
 				require.Nil(t, p.DeleteUEPolicyAssociation(a.ID))
 				_, pending = p.Context().UEPolicyCleanup(a.ID)

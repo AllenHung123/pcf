@@ -34,8 +34,9 @@ func (p *Processor) CreateUEPolicyAssociation(
 
 	association := p.Context().NewUEPolicyAssociation(request, negotiated)
 	if association.IsDeleted() {
+		// Only reachable when a Delete retires this association concurrently.
 		return nil, nil, uePolicyProblem(http.StatusServiceUnavailable, "AMF_CLEANUP_PENDING",
-			"the previous UE policy association is awaiting AMF subscription cleanup")
+			"the UE policy association of this SUPI is being deleted; retry the Create")
 	}
 	if !association.MatchesRequest(request) {
 		return nil, nil, uePolicyProblem(http.StatusConflict, "ASSOCIATION_EXISTS",
@@ -179,10 +180,18 @@ func (p *Processor) DeleteUEPolicyAssociation(id string) *models.ProblemDetails 
 	}
 	amfURI, subscriptionID, supi, servingNFID := association.AMFSubscription()
 	if subscriptionID == "" && association.SubscriptionUncertain() {
-		detail := "AMF subscription outcome unknown; remote reconciliation required"
-		association.SetDeliveryError(detail, false)
-		logger.CallbackLog.Errorf("UE policy cleanup %s: %s", id, detail)
-		return uePolicyProblem(http.StatusBadGateway, "AMF_CLEANUP_PENDING", detail)
+		// The N1N2MessageSubscribe outcome is unknown and no subscription ID was
+		// ever received, so there is no resource the PCF can address with
+		// N1N2MessageUnSubscribe (TS 29.518 5.2.2.3.4 needs the ID), and no
+		// later Delete can do better. TS 29.525 4.2.5: the PCF shall delete the
+		// policy association. Drop the local state; a subscription that the AMF
+		// may still hold belongs to the AMF UE context, and its notifications
+		// reach a removed association ID and are acknowledged as stale.
+		association.SetDeliveryError("AMF subscription outcome unknown; deleted locally", false)
+		logger.CallbackLog.Warnf("UE policy association %s (SUPI %s): AMF N1 subscription outcome at %s is unknown "+
+			"and has no ID; deleted locally without N1N2MessageUnSubscribe", id, supi, amfURI)
+		p.Context().UEPolicyCleanupPool.Delete(id)
+		return nil
 	}
 
 	if subscriptionID != "" {

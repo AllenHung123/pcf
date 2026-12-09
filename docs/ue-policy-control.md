@@ -105,7 +105,12 @@ retries a transfer that the AMF rejected with a temporary 409 cause but without
   not marked failed.
 - Delete first retires local delivery and stops timers. A successful unsubscribe
   or AMF 404 completes cleanup. Other failures retain observable compensation
-  state so a repeated Delete can retry the unsubscribe.
+  state so a repeated Delete can retry the unsubscribe; that pending
+  compensation does not block a new Create for the same SUPI.
+- If N1N2MessageSubscribe failed with an unknown outcome and no subscription ID
+  was received, there is nothing the PCF can unsubscribe. Delete then removes
+  the association locally, logs a warning and answers 204. A later successful
+  subscription of a live association clears the unknown state.
 - PCF-initiated procedures use PTI values 80H-FEH (TS 24.501 D.1.2; 01H-77H
   belong to the UE), allocated in order and never reused within an
   association, so one association can run at most 127 procedures; after that a
