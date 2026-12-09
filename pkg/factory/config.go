@@ -329,6 +329,13 @@ func (t URSPTrafficDescriptorConfig) validate() error {
 		if err != nil || ip.To4() == nil {
 			return fmt.Errorf("invalid destination IPv4 prefix %q", t.DestinationIPv4)
 		}
+		// TS 24.526 Table 5.2.1 encodes a four octet address and a four octet
+		// mask. An IPv4-mapped IPv6 prefix such as ::ffff:192.0.2.0/120 also
+		// has an IPv4 address but a 16 octet mask, so only a.b.c.d/n is valid.
+		if len(network.Mask) != net.IPv4len {
+			return fmt.Errorf("destination IPv4 prefix %q must be written as a.b.c.d/n, "+
+				"not as an IPv4-mapped IPv6 prefix", t.DestinationIPv4)
+		}
 		if !ip.Equal(network.IP) {
 			return fmt.Errorf("destination IPv4 prefix %q has host bits set", t.DestinationIPv4)
 		}
