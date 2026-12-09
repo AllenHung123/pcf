@@ -56,6 +56,13 @@ configuration:
             pduSessionType: IPV4
 ```
 
+`enabled` defaults to false. While it is false, or when the `ursp` section is
+absent, the PCF behaves like a PCF without this feature: Create, Read, Update
+(`/update`) and Delete of `npcf-ue-policy-control/v1/policies` answer
+`501 Not Implemented`, no association is created and the AMF is never called.
+An AMF that has UE policy association creation enabled must therefore run with
+a PCF that has `ursp.enabled: true`.
+
 Traffic descriptors support Match-all or a combination of a destination IPv4
 CIDR prefix, `TCP`/`UDP`, and either a single destination port or a destination
 port range. A range is written as `destinationPortRange: {low: 4000, high:
