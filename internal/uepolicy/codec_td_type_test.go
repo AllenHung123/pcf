@@ -58,8 +58,11 @@ func TestTrafficDescriptorComponentTypesFollowTable521(t *testing.T) {
 		want []byte
 	}{
 		{"match-all", factory.URSPTrafficDescriptorConfig{MatchAll: true}, []byte{0x01}},
-		{"IPv4 remote address", factory.URSPTrafficDescriptorConfig{DestinationIPv4: "192.0.2.0/24"},
-			[]byte{0x10, 192, 0, 2, 0, 255, 255, 255, 0}},
+		{
+			"IPv4 remote address",
+			factory.URSPTrafficDescriptorConfig{DestinationIPv4: "192.0.2.0/24"},
+			[]byte{0x10, 192, 0, 2, 0, 255, 255, 255, 0},
+		},
 		{"protocol identifier", factory.URSPTrafficDescriptorConfig{Protocol: "UDP"}, []byte{0x30, 17}},
 		{"single remote port", factory.URSPTrafficDescriptorConfig{DestinationPort: &port}, []byte{0x50, 0x1f, 0x90}},
 		{"remote port range", factory.URSPTrafficDescriptorConfig{
