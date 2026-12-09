@@ -103,7 +103,10 @@ retries a transfer that the AMF rejected with a temporary 409 cause but without
 - Complete, Reject, transfer failure and Delete stop T3501. Reject results are
   tracked per failed UPSC/instruction; instructions omitted from the result are
   not marked failed.
-- Delete first retires local delivery and stops timers. A successful unsubscribe
+- Delete first retires local delivery and stops timers. If a transfer to the AMF
+  is already in flight, Delete waits for it without holding the PCF-wide
+  association lock, so Create and Delete of other SUPIs are not delayed. A
+  successful unsubscribe
   or AMF 404 completes cleanup. Other failures retain observable compensation
   state so a repeated Delete can retry the unsubscribe; that pending
   compensation does not block a new Create for the same SUPI.

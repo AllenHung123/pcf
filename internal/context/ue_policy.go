@@ -355,13 +355,17 @@ func (c *PCFContext) GetUEPolicyAssociation(id string) (*UEPolicyAssociation, bo
 
 func (c *PCFContext) DeleteUEPolicyAssociation(id string) bool {
 	c.uePolicyAssociationMu.Lock()
-	defer c.uePolicyAssociationMu.Unlock()
 	value, ok := c.UEPolicyAssociationPool.LoadAndDelete(id)
+	association, isAssociation := value.(*UEPolicyAssociation)
+	if ok && isAssociation {
+		association.markDeleted()
+	}
+	c.uePolicyAssociationMu.Unlock()
 	if !ok {
 		return false
 	}
-	association, ok := value.(*UEPolicyAssociation)
-	if ok {
+	if isAssociation {
+		// May wait for an in-flight Namf transfer; see RetireUEPolicyAssociation.
 		association.StopDelivery()
 	}
 	return true
@@ -598,12 +602,27 @@ func (a *UEPolicyAssociation) ScheduleDelivery(delay time.Duration, retry func()
 
 // Retire removes the live association first, but keeps compensation metadata
 // separately until unsubscribe succeeds (or confirms the resource is absent).
+//
+// The context-wide lock only covers the pool move and the deleted mark, which
+// already stops every later Dispatch, timer callback and transition.
+// StopDelivery then waits (sendMu) for a transfer that is already in flight,
+// e.g. a T3501 retransmission bounded by the 10 s Namf timeout; that wait must
+// not hold the context-wide lock, or Create and Delete of every other SUPI
+// would stall behind one slow AMF call.
 func (c *PCFContext) RetireUEPolicyAssociation(a *UEPolicyAssociation) {
 	c.uePolicyAssociationMu.Lock()
-	defer c.uePolicyAssociationMu.Unlock()
-	a.StopDelivery()
+	a.markDeleted()
 	c.UEPolicyCleanupPool.Store(a.ID, a)
 	c.UEPolicyAssociationPool.Delete(a.ID)
+	c.uePolicyAssociationMu.Unlock()
+	a.StopDelivery()
+}
+
+// markDeleted needs only a.mu, which is never held across a network call.
+func (a *UEPolicyAssociation) markDeleted() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.deleted = true
 }
 func (c *PCFContext) UEPolicyCleanup(id string) (*UEPolicyAssociation, bool) {
 	value, ok := c.UEPolicyCleanupPool.Load(id)
