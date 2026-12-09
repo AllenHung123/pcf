@@ -370,7 +370,7 @@ func (p *Processor) handleT3501Expiry(
 		return
 	}
 	command, retransmit, aborted := association.ExpireT3501(pti, config.T3501Duration())
-	_, _, supi, _ := association.AMFSubscription()
+	supi := association.PolicyAssociation().Request.Supi
 	if aborted {
 		// TS 24.501 D.2.1.5 a): on the fifth expiry the PCF aborts the procedure.
 		business.IncUEPolicyDelivery(business.RESULT_TIMED_OUT)
