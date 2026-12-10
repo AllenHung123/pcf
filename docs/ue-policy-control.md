@@ -140,3 +140,28 @@ The fixed policy is limited to non-roaming, 3GPP access. The reference profile
 uses IPv4 and SSC mode 1. OS/application identifiers, IPv6, local address/port,
 FQDN and dynamic traffic descriptors, UDR or Webconsole policy updates, and
 SMF/UPF/RAN changes are not implemented.
+
+## Metrics and logs
+
+When `configuration.metrics.enable` is true, the PCF exports three UE policy
+business metrics. The namespace is `configuration.metrics.namespace` (default
+`free5gc`) and the subsystem is `pcf_business`; like other free5GC business
+metrics they carry no `nf_type` label.
+
+| Metric | Type | Labels | Updated when |
+|---|---|---|---|
+| `free5gc_pcf_business_ue_policy_associations` | gauge, computed at scrape | none | number of live UE policy associations |
+| `free5gc_pcf_business_ue_policy_delivery_total` | counter | `result`: `complete`, `rejected`, `failed`, `timed_out` | a transaction ends: MANAGE UE POLICY COMPLETE, MANAGE UE POLICY COMMAND REJECT, N1N2MessageTransfer failure (HTTP error, cause not accepted, or AMF transfer-failure notification), fifth T3501 expiry |
+| `free5gc_pcf_business_ue_policy_retry_total` | counter | `reason`: `t3501_expiry`, `retry_after`, `awaiting_connectivity` | a T3501 retransmission (expiry one to four), a retry scheduled after an AMF temporary rejection, a delivery left waiting for a `CON_STATE_CH` `CONNECTED` report |
+
+Every label value is created at zero when the PCF starts, so an idle PCF
+reports `0` and the first event is visible to `increase()`/`rate()`. A Delete
+that cancels an active transaction is not counted as a delivery result.
+
+The PCF logs at Info level when it receives MANAGE UE POLICY COMPLETE, when it
+receives MANAGE UE POLICY COMMAND REJECT (with UPSC, failed instruction order
+and cause for each failed instruction), on each T3501 retransmission and on the
+fifth T3501 expiry, when a transfer fails, and when it does not deliver URSP
+because the serving PLMN differs from `ursp.plmnId`, the access type is not
+3GPP access, or the association is a roaming one. An undecodable UE response is
+logged at Warning level with its bytes.
