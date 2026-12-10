@@ -150,7 +150,9 @@ func encodeTrafficDescriptor(td factory.URSPTrafficDescriptorConfig) ([]byte, er
 	var out []byte
 	if td.DestinationIPv4 != "" {
 		ip, network, err := net.ParseCIDR(td.DestinationIPv4)
-		if err != nil || ip.To4() == nil {
+		if err != nil || ip.To4() == nil || len(network.Mask) != net.IPv4len {
+			// The mask must be four octets (TS 24.526 Table 5.2.1); an
+			// IPv4-mapped IPv6 prefix would otherwise emit a 16 octet mask.
 			return nil, fmt.Errorf("invalid destination IPv4 prefix %q", td.DestinationIPv4)
 		}
 		if !ip.Equal(network.IP) {

@@ -48,7 +48,28 @@ func (s *Server) getUePolicyRoutes() []Route {
 	}
 }
 
+// uePolicyControlDisabled answers 501 Not Implemented while
+// configuration.ursp.enabled is false or the ursp section is absent. This is
+// what the upstream free5GC PCF, which does not implement
+// Npcf_UEPolicyControl, answers for all four operations, so a PCF with URSP
+// off behaves like one without the feature (TS 29.500 Table 5.2.7.1-1 lists
+// 501 as a service-specific status code for every method).
+func (s *Server) uePolicyControlDisabled(c *gin.Context) bool {
+	if cfg := s.Config(); cfg != nil && cfg.Configuration != nil &&
+		cfg.Configuration.URSP != nil && cfg.Configuration.URSP.Enabled {
+		return false
+	}
+	writeUEPolicyProblem(c, &models.ProblemDetails{
+		Status: http.StatusNotImplemented, Title: "Not Implemented",
+		Detail: "Npcf_UEPolicyControl is disabled (configuration.ursp.enabled is false)",
+	})
+	return true
+}
+
 func (s *Server) HTTPDeleteIndividualUEPolicyAssociation(c *gin.Context) {
+	if s.uePolicyControlDisabled(c) {
+		return
+	}
 	id := c.Param("polAssoId")
 	if id == "" {
 		writeUEPolicyProblem(c, &models.ProblemDetails{
@@ -64,6 +85,9 @@ func (s *Server) HTTPDeleteIndividualUEPolicyAssociation(c *gin.Context) {
 }
 
 func (s *Server) HTTPReadIndividualUEPolicyAssociation(c *gin.Context) {
+	if s.uePolicyControlDisabled(c) {
+		return
+	}
 	response, problem := s.Processor().ReadUEPolicyAssociation(c.Param("polAssoId"))
 	if problem != nil {
 		writeUEPolicyProblem(c, problem)
@@ -73,6 +97,9 @@ func (s *Server) HTTPReadIndividualUEPolicyAssociation(c *gin.Context) {
 }
 
 func (s *Server) HTTPReportObservedEventTriggersForIndividualUEPolicyAssociation(c *gin.Context) {
+	if s.uePolicyControlDisabled(c) {
+		return
+	}
 	var request models.Pcf_UEPolCtrl_PolicyAssociationUpdateRequest
 	if problem := decodeUEPolicyJSON(c, &request); problem != nil {
 		writeUEPolicyProblem(c, problem)
@@ -92,6 +119,9 @@ func (s *Server) HTTPReportObservedEventTriggersForIndividualUEPolicyAssociation
 }
 
 func (s *Server) HTTPCreateIndividualUEPolicyAssociation(c *gin.Context) {
+	if s.uePolicyControlDisabled(c) {
+		return
+	}
 	var request models.Pcf_UEPolCtrl_PolicyAssociationRequest
 	if problem := decodeUEPolicyJSON(c, &request); problem != nil {
 		writeUEPolicyProblem(c, problem)

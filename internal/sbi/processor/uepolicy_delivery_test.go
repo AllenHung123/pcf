@@ -59,6 +59,8 @@ type policyAMF struct {
 	unsubscribes    atomic.Int32
 	reject          atomic.Bool
 	retrySeconds    atomic.Int32
+	subscribeFail   atomic.Bool // N1N2MessageSubscribe answers 500 without an ID
+	noErrInfo       atomic.Bool // 409 without the optional errInfo (no retryAfter at all)
 	deleteStatus    atomic.Int32
 	deleteEntered   chan struct{}
 	deleteRelease   chan struct{}
@@ -79,6 +81,13 @@ func newPolicyAMF(t *testing.T) *policyAMF {
 			fmt.Fprintf(w, `{"nfInstances":[{"nfInstanceId":"00000000-0000-4000-8000-000000000001","nfType":"AMF","nfStatus":"REGISTERED","nfServices":[{"serviceInstanceId":"comm","serviceName":"namf-comm","nfServiceStatus":"REGISTERED","scheme":"http","apiPrefix":%q}]}]}`, m.server.URL)
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/subscriptions"):
 			m.subscriptions.Add(1)
+			if m.subscribeFail.Load() {
+				w.WriteHeader(500)
+				if _, err := io.WriteString(w, `{"status":500,"cause":"SYSTEM_FAILURE"}`); err != nil {
+					t.Error(err)
+				}
+				return
+			}
 			var body models.Amf_Comm_UeN1N2InfoSubscriptionCreateData
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
@@ -126,7 +135,13 @@ func newPolicyAMF(t *testing.T) *policyAMF {
 			m.commands = append(m.commands, append([]byte(nil), body.BinaryDataN1Message.Content...))
 			m.failureCallback = body.JsonData.N1n2FailureTxfNotifURI
 			m.mu.Unlock()
-			if m.reject.Load() {
+			if m.reject.Load() && m.noErrInfo.Load() {
+				w.WriteHeader(409)
+				problem := `{"error":{"status":409,"cause":"TEMPORARY_REJECT_REGISTRATION_ONGOING"}}`
+				if _, err := io.WriteString(w, problem); err != nil {
+					t.Error(err)
+				}
+			} else if m.reject.Load() {
 				w.WriteHeader(409)
 				fmt.Fprintf(w, `{"error":{"status":409,"cause":"TEMPORARY_REJECT_REGISTRATION_ONGOING"},"errInfo":{"retryAfter":%d}}`, m.retrySeconds.Load())
 			} else {
@@ -185,11 +200,12 @@ func TestUEPolicyRegistrationDeferralReusesAssociationAndSubscription(t *testing
 	amf.reject.Store(true)
 	p.StartUEPolicyDelivery(a.ID)
 	pending, attempts, detail := a.DeliveryState()
-	require.False(t, pending)
+	require.True(t, pending, "a 409 without retryAfter is retried after the default interval")
 	require.EqualValues(t, 1, attempts)
 	require.Contains(t, detail, "REGISTRATION_ONGOING")
 	require.Contains(t, detail, "no retryAfter")
-	require.Zero(t, clock.count(), "no arbitrary retry or T3501 on rejected transport")
+	require.Equal(t, 1, clock.count(), "one deferred retry, no T3501 on rejected transport")
+	require.Equal(t, factory.DefaultTemporaryRejectRetry, clock.last(t).delay)
 	active, old := a.TransactionSnapshot()
 	require.Nil(t, active)
 	require.Equal(t, pcf_context.UEPolicyTransactionFailed, old.Status)
@@ -338,8 +354,13 @@ func TestUEPolicyDeleteFailureRetainsCompensationWithoutLiveTransaction(t *testi
 				require.True(t, pending)
 				_, _, detail := a.DeliveryState()
 				require.Contains(t, detail, "unsubscribe pending")
-				_, _, createProblem := p.CreateUEPolicyAssociation(validUEPolicyRequest())
-				require.Equal(t, "AMF_CLEANUP_PENDING", createProblem.Cause)
+				// The pending compensation no longer blocks a new association.
+				fresh, _, createProblem := p.CreateUEPolicyAssociation(validUEPolicyRequest())
+				require.Nil(t, createProblem)
+				require.NotEqual(t, a.ID, fresh.ID)
+				_, pending = p.Context().UEPolicyCleanup(a.ID)
+				require.True(t, pending, "the old compensation stays addressable by its ID")
+				t.Cleanup(func() { _ = p.DeleteUEPolicyAssociation(fresh.ID) })
 				amf.deleteStatus.Store(204)
 				require.Nil(t, p.DeleteUEPolicyAssociation(a.ID))
 				_, pending = p.Context().UEPolicyCleanup(a.ID)

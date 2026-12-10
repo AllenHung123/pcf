@@ -56,6 +56,13 @@ configuration:
             pduSessionType: IPV4
 ```
 
+`enabled` defaults to false. While it is false, or when the `ursp` section is
+absent, the PCF behaves like a PCF without this feature: Create, Read, Update
+(`/update`) and Delete of `npcf-ue-policy-control/v1/policies` answer
+`501 Not Implemented`, no association is created and the AMF is never called.
+An AMF that has UE policy association creation enabled must therefore run with
+a PCF that has `ursp.enabled: true`.
+
 Traffic descriptors support Match-all or a combination of a destination IPv4
 CIDR prefix, `TCP`/`UDP`, and either a single destination port or a destination
 port range. A range is written as `destinationPortRange: {low: 4000, high:
@@ -74,6 +81,10 @@ component.
 retransmits the saved command on expiries one through four and aborts on the
 fifth expiry.
 
+`temporaryRejectRetry` (optional, default `2s`) is the interval before the PCF
+retries a transfer that the AMF rejected with a temporary 409 cause but without
+`retryAfter`.
+
 ## Runtime contract
 
 - Create, Read, Update and Delete use the dedicated UE policy association
@@ -83,11 +94,14 @@ fifth expiry.
 - Create persists and returns the association before delivery begins. Delivery
   then discovers the serving AMF, creates one UPDP N1 subscription, creates the
   transaction before transfer, and sends a multipart N1N2 Message Transfer.
-- If AMF rejects the transfer because registration or handover is ongoing, the
-  association and subscription remain. The PCF retries only after an AMF
-  `retryAfter` timer or a negotiated `CON_STATE_CH` notification reporting
-  `CONNECTED`; delivery attempts are capped at five. Without either trigger,
-  the failed delivery is observable but is not left pending; a later UE policy
+- If AMF rejects the transfer because registration or handover is ongoing
+  (409 `TEMPORARY_REJECT_REGISTRATION_ONGOING`,
+  `TEMPORARY_REJECT_HANDOVER_ONGOING` or `HIGHER_PRIORITY_REQUEST_ONGOING`),
+  the association and subscription remain. The PCF retries after the AMF
+  `retryAfter` timer when one is given, or after a negotiated `CON_STATE_CH`
+  notification reporting `CONNECTED`. When the AMF gives neither (`retryAfter`
+  is optional in TS 29.518), the PCF retries after `ursp.temporaryRejectRetry`
+  (default 2 seconds). Delivery attempts are capped at five; a later UE policy
   request can start a new bounded procedure.
 - N1 replies use
   `/npcf-callback/v1/ue-policy/{associationId}/n1-message-notify`.
@@ -96,10 +110,22 @@ fifth expiry.
 - Complete, Reject, transfer failure and Delete stop T3501. Reject results are
   tracked per failed UPSC/instruction; instructions omitted from the result are
   not marked failed.
-- Delete first retires local delivery and stops timers. A successful unsubscribe
+- Delete first retires local delivery and stops timers. If a transfer to the AMF
+  is already in flight, Delete waits for it without holding the PCF-wide
+  association lock, so Create and Delete of other SUPIs are not delayed. A
+  successful unsubscribe
   or AMF 404 completes cleanup. Other failures retain observable compensation
-  state so a repeated Delete can retry the unsubscribe.
-- PTIs are never reused within an association. Association generations, timer
+  state so a repeated Delete can retry the unsubscribe; that pending
+  compensation does not block a new Create for the same SUPI.
+- If N1N2MessageSubscribe failed with an unknown outcome and no subscription ID
+  was received, there is nothing the PCF can unsubscribe. Delete then removes
+  the association locally, logs a warning and answers 204. A later successful
+  subscription of a live association clears the unknown state.
+- PCF-initiated procedures use PTI values 80H-FEH (TS 24.501 D.1.2; 01H-77H
+  belong to the UE), allocated in order and never reused within an
+  association, so one association can run at most 127 procedures; after that a
+  new procedure needs the association to be deleted and created again.
+  Association generations, timer
   generations, subscription IDs, transfer URIs and transaction callback values
   reject delayed notifications from earlier work.
 - TS 29.500 does not use OAuth access tokens for notification callbacks.

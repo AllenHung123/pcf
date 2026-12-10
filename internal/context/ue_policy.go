@@ -14,6 +14,15 @@ import (
 
 var ErrNoUEPolicyPTI = errors.New("no PTI is available in this association")
 
+// PTI range of PCF-initiated UE policy delivery procedures. TS 24.501
+// V17.15.0 D.1.2: "When the UE initiates a procedure, the UE shall use a PTI
+// value in range between 01H and 77H. When the PCF initiates a procedure, the
+// PCF shall use a PTI value in range between 80H and FEH."
+const (
+	UEPolicyPTIFirst byte = 0x80
+	UEPolicyPTILast  byte = 0xFE
+)
+
 // UEPolicyTimer permits deterministic expiry tests without sleeping.
 type UEPolicyTimer interface{ Stop() bool }
 type UEPolicyTimerFactory func(time.Duration, func()) UEPolicyTimer
@@ -95,6 +104,10 @@ func (a *UEPolicyAssociation) SetAMFSubscription(amfURI, location, id string) {
 	a.AMFURI = amfURI
 	a.SubscriptionURI = location
 	a.SubscriptionID = id
+	if id != "" {
+		// A known subscription ID resolves an earlier unknown outcome.
+		a.subscriptionUncertain = false
+	}
 	a.UpdatedAt = time.Now()
 }
 
@@ -116,6 +129,11 @@ func (c *PCFContext) NewUEPolicyAssociation(
 ) *UEPolicyAssociation {
 	c.uePolicyAssociationMu.Lock()
 	defer c.uePolicyAssociationMu.Unlock()
+	// Only a live association of the same SUPI is reused. A deleted one that
+	// still waits for AMF unsubscribe compensation (UEPolicyCleanupPool) does
+	// not block a new association: the compensation stays addressable by its
+	// own ID, and notifications for its subscription reach a removed ID and
+	// are acknowledged as stale.
 	var existing *UEPolicyAssociation
 	c.UEPolicyAssociationPool.Range(func(_, value any) bool {
 		candidate := value.(*UEPolicyAssociation)
@@ -125,16 +143,6 @@ func (c *PCFContext) NewUEPolicyAssociation(
 		}
 		return true
 	})
-	if existing == nil {
-		c.UEPolicyCleanupPool.Range(func(_, value any) bool {
-			candidate := value.(*UEPolicyAssociation)
-			if candidate.PolicyAssociation().Request.Supi == req.Supi {
-				existing = candidate
-				return false
-			}
-			return true
-		})
-	}
 	if existing != nil {
 		return existing
 	}
@@ -147,7 +155,7 @@ func (c *PCFContext) NewUEPolicyAssociation(
 		CreatedAt:   now,
 		UpdatedAt:   now,
 		ptiCooldown: make(map[byte]time.Time),
-		nextPTI:     1,
+		nextPTI:     UEPolicyPTIFirst,
 		usedPTI:     make(map[byte]bool),
 	}
 	c.UEPolicyAssociationPool.Store(association.ID, association)
@@ -183,11 +191,13 @@ func (a *UEPolicyAssociation) BeginTransaction(
 	now := time.Now()
 	// PTI is the only wire correlation within an association. Never reuse it
 	// in that association; a recreated association has a distinct callback ID.
+	// Allocation cycles through 80H-FEH (TS 24.501 D.1.2) and skips used values,
+	// so an association can run at most 127 procedures.
 	var pti byte
-	for i := 0; i < 254; i++ {
+	for i := 0; i <= int(UEPolicyPTILast-UEPolicyPTIFirst); i++ {
 		pti = a.nextPTI
-		if pti == 0 || pti == 255 {
-			pti = 1
+		if pti < UEPolicyPTIFirst || pti > UEPolicyPTILast {
+			pti = UEPolicyPTIFirst
 		}
 		a.nextPTI = pti + 1
 		if !a.usedPTI[pti] {
@@ -345,13 +355,17 @@ func (c *PCFContext) GetUEPolicyAssociation(id string) (*UEPolicyAssociation, bo
 
 func (c *PCFContext) DeleteUEPolicyAssociation(id string) bool {
 	c.uePolicyAssociationMu.Lock()
-	defer c.uePolicyAssociationMu.Unlock()
 	value, ok := c.UEPolicyAssociationPool.LoadAndDelete(id)
+	association, isAssociation := value.(*UEPolicyAssociation)
+	if ok && isAssociation {
+		association.markDeleted()
+	}
+	c.uePolicyAssociationMu.Unlock()
 	if !ok {
 		return false
 	}
-	association, ok := value.(*UEPolicyAssociation)
-	if ok {
+	if isAssociation {
+		// May wait for an in-flight Namf transfer; see RetireUEPolicyAssociation.
 		association.StopDelivery()
 	}
 	return true
@@ -588,12 +602,27 @@ func (a *UEPolicyAssociation) ScheduleDelivery(delay time.Duration, retry func()
 
 // Retire removes the live association first, but keeps compensation metadata
 // separately until unsubscribe succeeds (or confirms the resource is absent).
+//
+// The context-wide lock only covers the pool move and the deleted mark, which
+// already stops every later Dispatch, timer callback and transition.
+// StopDelivery then waits (sendMu) for a transfer that is already in flight,
+// e.g. a T3501 retransmission bounded by the 10 s Namf timeout; that wait must
+// not hold the context-wide lock, or Create and Delete of every other SUPI
+// would stall behind one slow AMF call.
 func (c *PCFContext) RetireUEPolicyAssociation(a *UEPolicyAssociation) {
 	c.uePolicyAssociationMu.Lock()
-	defer c.uePolicyAssociationMu.Unlock()
-	a.StopDelivery()
+	a.markDeleted()
 	c.UEPolicyCleanupPool.Store(a.ID, a)
 	c.UEPolicyAssociationPool.Delete(a.ID)
+	c.uePolicyAssociationMu.Unlock()
+	a.StopDelivery()
+}
+
+// markDeleted needs only a.mu, which is never held across a network call.
+func (a *UEPolicyAssociation) markDeleted() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.deleted = true
 }
 func (c *PCFContext) UEPolicyCleanup(id string) (*UEPolicyAssociation, bool) {
 	value, ok := c.UEPolicyCleanupPool.Load(id)

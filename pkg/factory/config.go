@@ -174,15 +174,31 @@ type URSPConfig struct {
 	UPSC    uint16           `yaml:"upsc"`
 	T3501   time.Duration    `yaml:"t3501,omitempty"`
 	Rules   []URSPRuleConfig `yaml:"rules"`
+	// TemporaryRejectRetry is the delay before the PCF retries an
+	// N1N2MessageTransfer that the AMF rejected with a temporary 409 cause
+	// but without errInfo.retryAfter. Zero means DefaultTemporaryRejectRetry.
+	TemporaryRejectRetry time.Duration `yaml:"temporaryRejectRetry,omitempty"`
 }
 
 const DefaultT3501 = 30 * time.Second
+
+// DefaultTemporaryRejectRetry is the local retry interval used when an AMF
+// rejects a transfer as temporary (e.g. TEMPORARY_REJECT_REGISTRATION_ONGOING)
+// without a retryAfter value (TS 29.518 6.1.6.2.32: retryAfter is optional).
+const DefaultTemporaryRejectRetry = 2 * time.Second
 
 func (c *URSPConfig) T3501Duration() time.Duration {
 	if c == nil || c.T3501 == 0 {
 		return DefaultT3501
 	}
 	return c.T3501
+}
+
+func (c *URSPConfig) TemporaryRejectRetryDuration() time.Duration {
+	if c == nil || c.TemporaryRejectRetry <= 0 {
+		return DefaultTemporaryRejectRetry
+	}
+	return c.TemporaryRejectRetry
 }
 
 type PLMNConfig struct {
@@ -243,6 +259,9 @@ func (c *URSPConfig) Validate() error {
 	}
 	if c.T3501 < 0 {
 		return fmt.Errorf("URSP T3501 must be positive")
+	}
+	if c.TemporaryRejectRetry < 0 {
+		return fmt.Errorf("URSP temporaryRejectRetry must be positive")
 	}
 
 	rulePrecedence := make(map[uint8]struct{}, len(c.Rules))
@@ -309,6 +328,13 @@ func (t URSPTrafficDescriptorConfig) validate() error {
 		ip, network, err := net.ParseCIDR(t.DestinationIPv4)
 		if err != nil || ip.To4() == nil {
 			return fmt.Errorf("invalid destination IPv4 prefix %q", t.DestinationIPv4)
+		}
+		// TS 24.526 Table 5.2.1 encodes a four octet address and a four octet
+		// mask. An IPv4-mapped IPv6 prefix such as ::ffff:192.0.2.0/120 also
+		// has an IPv4 address but a 16 octet mask, so only a.b.c.d/n is valid.
+		if len(network.Mask) != net.IPv4len {
+			return fmt.Errorf("destination IPv4 prefix %q must be written as a.b.c.d/n, "+
+				"not as an IPv4-mapped IPv6 prefix", t.DestinationIPv4)
 		}
 		if !ip.Equal(network.IP) {
 			return fmt.Errorf("destination IPv4 prefix %q has host bits set", t.DestinationIPv4)
