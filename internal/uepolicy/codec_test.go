@@ -93,11 +93,12 @@ func TestEncodeIPPortTrafficDescriptorsAndPrecedenceOrdering(t *testing.T) {
 	got, err := EncodeURSPRules(rules)
 	require.NoError(t, err)
 
-	// TS 24.526 5.2: IPv4 remote address (0x20), protocol (0x30), and
-	// single remote port (0x50), with the mask and port in network byte order.
+	// TS 24.526 V17.8.0 Table 5.2.1: IPv4 remote address (0x10), protocol
+	// (0x30), and single remote port (0x50), with the mask and port in network
+	// byte order.
 	wantFirstRule, err := hex.DecodeString(
 		"0025" + "0a" + "000e" +
-			"20c6336414ffffffff" + "3011" + "500fa0" +
+			"10c6336414ffffffff" + "3011" + "500fa0" +
 			"0012" + "0010" + "0a" + "000d" + "040b0a6c6f776c6174656e6379",
 	)
 	require.NoError(t, err)

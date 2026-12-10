@@ -41,10 +41,16 @@ The encoder follows TS 24.526 Release 17 section 5.2:
 | Component | Identifier | Value |
 |---|---:|---|
 | Match-all | `0x01` | none |
-| IPv4 remote address | `0x20` | four address octets, then four mask octets |
+| IPv4 remote address | `0x10` | four address octets, then four mask octets |
 | Protocol/next header | `0x30` | one octet (`6` TCP, `17` UDP) |
 | Single remote port | `0x50` | two octets, network byte order |
 | Remote port range | `0x51` | two-octet low then two-octet high limit |
+
+The identifiers are the traffic descriptor component type identifiers of TS
+24.526 V17.8.0 Table 5.2.1 (IPv4 remote address type is `00010000`). `0x20`
+is not a traffic descriptor type in that table; it is spare, and a UE treats a
+rule that carries it as an unknown URSP rule (TS 24.526 section 4.2.3). Earlier
+revisions of this encoder sent `0x20` for IPv4 remote addresses.
 
 Lower numeric precedence has higher priority. Rules and RSDs are encoded in
 that order. Match-all is exclusive and, when configured, must be the
@@ -126,7 +132,7 @@ session-release change is needed.
    configuration. Start all NFs and confirm NRF registration.
 3. Confirm the UE is subscribed to the S-NSSAI and both DNNs. Confirm the AMF
    and the exact ClaudIA patched UE revision support Release 17 UPDP and the
-   `0x20`, `0x30`, `0x50`, and `0x51` traffic descriptor components. The
+   `0x10`, `0x30`, `0x50`, and `0x51` traffic descriptor components. The
    currently published ClaudIA CLI matcher description is not enough.
 
 ### 2. Policy delivery
@@ -135,7 +141,7 @@ session-release change is needed.
 2. Register the UE and locate Npcf UE Policy Association Create, Namf
    N1N2MessageSubscribe, and N1N2MessageTransfer.
 3. Decode the MANAGE UE POLICY COMMAND. Check rule precedence `10`, `20`, and
-   `255`, component bytes `20/30/50`, the exact addresses/masks/ports, and DNNs.
+   `255`, component bytes `10/30/50`, the exact addresses/masks/ports, and DNNs.
 4. Require a matching PTI in MANAGE UE POLICY COMPLETE. A successful Namf
    transfer alone is not proof that the UE accepted the policy.
 5. Use ClaudIA's policy display/decoder to prove it retained all three rules.

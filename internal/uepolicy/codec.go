@@ -20,8 +20,13 @@ const (
 	MessageTypeManageComplete byte = 0x02
 	MessageTypeManageReject   byte = 0x03
 
+	// Traffic descriptor component type identifiers, TS 24.526 V17.8.0
+	// Table 5.2.1: 00000001 match-all, 00010000 IPv4 remote address,
+	// 00110000 protocol identifier/next header, 01010000 single remote port,
+	// 01010001 remote port range. 0x20 is spare in that list and a UE shall
+	// interpret it as unknown.
 	trafficDescriptorMatchAll         byte = 0x01
-	trafficDescriptorIPv4Remote       byte = 0x20
+	trafficDescriptorIPv4Remote       byte = 0x10
 	trafficDescriptorProtocol         byte = 0x30
 	trafficDescriptorSingleRemotePort byte = 0x50
 	trafficDescriptorRemotePortRange  byte = 0x51
