@@ -63,7 +63,7 @@ func TestUEPolicyControlAnswers501WhenURSPIsDisabled(t *testing.T) {
 		ursp *factory.URSPConfig
 	}{
 		{"no ursp section", nil},
-		{"ursp.enabled false", &factory.URSPConfig{Enabled: false, PlmnID: factory.PLMNConfig{MCC: "001", MNC: "01"}}},
+		{"ursp.enabled false", &factory.URSPConfig{Source: "local", Enabled: false, PlmnID: factory.PLMNConfig{MCC: "001", MNC: "01"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, ctx := newUEPolicySwitchServer(t, tc.ursp)
@@ -89,7 +89,7 @@ func TestUEPolicyControlAnswers501WhenURSPIsDisabled(t *testing.T) {
 
 func TestUEPolicyControlWorksWhenURSPIsEnabled(t *testing.T) {
 	ssc := uint8(1)
-	server, _ := newUEPolicySwitchServer(t, &factory.URSPConfig{
+	server, _ := newUEPolicySwitchServer(t, &factory.URSPConfig{Source: "local",
 		Enabled: true, PlmnID: factory.PLMNConfig{MCC: "001", MNC: "01"}, UPSC: 1,
 		Rules: []factory.URSPRuleConfig{{
 			TrafficDescriptor:         factory.URSPTrafficDescriptorConfig{MatchAll: true},

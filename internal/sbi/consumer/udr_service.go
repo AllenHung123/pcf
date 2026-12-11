@@ -1,9 +1,16 @@
 package consumer
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
@@ -13,6 +20,92 @@ import (
 	"github.com/free5gc/pcf/internal/util"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 )
+
+// GetUEPolicySet reads the subscriber-specific UE policy document. A missing
+// document is distinct from a transport failure and never permits a shared
+// local policy to be delivered on the UDR path.
+func (s *nudrService) GetUEPolicySet(uri, supi string) (*models.Udr_DR_UePolicySet, *models.ProblemDetails, error) {
+	if uri == "" || supi == "" {
+		return nil, nil, errors.New("UDR URI and SUPI are required")
+	}
+	ctx, pd, err := s.consumer.Context().GetTokenCtx(models.Nrf_NFMgmt_ServiceName_NUDR_DR, models.Nrf_NFMgmt_NFType_UDR)
+	if err != nil || pd != nil {
+		return nil, pd, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	resp, err := s.getDataSubscription(uri).UEPolicySetDocumentApi.ReadUEPolicySet(ctx, &DR.ReadUEPolicySetRequest{UeId: &supi})
+	if err == nil {
+		if resp == nil {
+			return nil, nil, errors.New("UDR returned an empty UE policy response")
+		}
+		return resp.Udr_DR_UePolicySet, nil, nil
+	}
+	if apiErr, ok := err.(openapi.GenericOpenAPIError); ok {
+		if response, ok := apiErr.Model().(DR.ReadUEPolicySetError); ok && response.ProblemDetails != nil {
+			return nil, response.ProblemDetails, nil
+		}
+	}
+	return nil, nil, err
+}
+
+// UpdateUEPolicyUPSIs records the sections confirmed by the UE using the
+// existing Nudr_DataRepository PATCH operation.
+func (s *nudrService) UpdateUEPolicyUPSIs(uri, supi string, upsis []string) (*models.ProblemDetails, error) {
+	if uri == "" || supi == "" {
+		return nil, errors.New("UDR URI and SUPI are required")
+	}
+	ctx, pd, err := s.consumer.Context().GetTokenCtx(models.Nrf_NFMgmt_ServiceName_NUDR_DR, models.Nrf_NFMgmt_NFType_UDR)
+	if err != nil || pd != nil {
+		return pd, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if len(upsis) == 0 {
+		// The generated PATCH model omits an empty slice. Send the same
+		// Nudr PATCH with an explicit empty JSON array to clear the last UPSI.
+		cfg := DR.NewConfiguration()
+		cfg.SetBasePath(uri)
+		cfg.SetMetrics(sbi_metrics.SbiMetricHook)
+		path := strings.TrimRight(uri, "/") + "/policy-data/ues/" + url.PathEscape(supi) + "/ue-policy-set"
+		req, err := openapi.PrepareRequest(ctx, cfg, path, http.MethodPatch,
+			map[string]any{"upsis": []string{}},
+			map[string]string{"Content-Type": "application/json", "Accept": "application/problem+json"},
+			url.Values{}, url.Values{}, "", "", nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := openapi.CallAPI(cfg, req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNoContent {
+			return nil, nil
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		var problem models.ProblemDetails
+		if err := openapi.Deserialize(&problem, body, resp.Header.Get("Content-Type")); err == nil && problem.Status != 0 {
+			return &problem, nil
+		}
+		return nil, fmt.Errorf("UDR UPSI PATCH returned %s", resp.Status)
+	}
+	patch := models.Udr_DR_UePolicySetPatch{Upsis: upsis}
+	_, err = s.getDataSubscription(uri).UEPolicySetDocumentApi.UpdateUEPolicySet(ctx,
+		&DR.UpdateUEPolicySetRequest{UeId: &supi, RequestBody: &patch})
+	if err == nil {
+		return nil, nil
+	}
+	if apiErr, ok := err.(openapi.GenericOpenAPIError); ok {
+		if response, ok := apiErr.Model().(DR.UpdateUEPolicySetError); ok && response.ProblemDetails != nil {
+			return response.ProblemDetails, nil
+		}
+	}
+	return nil, err
+}
 
 type nudrService struct {
 	consumer *Consumer

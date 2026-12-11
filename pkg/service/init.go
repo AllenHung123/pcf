@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
@@ -192,6 +193,22 @@ func (a *PcfApp) Start() {
 	if a.cfg.AreMetricsEnabled() && a.metricsServer != nil {
 		go func() {
 			a.metricsServer.Run(&a.wg)
+		}()
+	}
+	if ursp := a.cfg.Configuration.URSP; ursp != nil && ursp.Enabled && ursp.Source != "local" {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			ticker := time.NewTicker(ursp.RefreshIntervalDuration())
+			defer ticker.Stop()
+			for {
+				select {
+				case <-a.ctx.Done():
+					return
+				case <-ticker.C:
+					a.processor.RefreshAllUEPolicyAssociations()
+				}
+			}
 		}()
 	}
 

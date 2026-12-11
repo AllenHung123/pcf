@@ -179,7 +179,7 @@ func deliveryFixture(t *testing.T) (*Processor, *pcf_context.UEPolicyAssociation
 	app := p.PCF.(*uePolicyTestPCF)
 	ctx.NrfUri = amf.server.URL
 	ssc := uint8(1)
-	app.cfg.Configuration.URSP = &factory.URSPConfig{Enabled: true, PlmnID: factory.PLMNConfig{MCC: "001", MNC: "01"}, UPSC: 1, T3501: time.Minute,
+	app.cfg.Configuration.URSP = &factory.URSPConfig{Source: "local", Enabled: true, PlmnID: factory.PLMNConfig{MCC: "001", MNC: "01"}, UPSC: 1, T3501: time.Minute,
 		Rules: []factory.URSPRuleConfig{{TrafficDescriptor: factory.URSPTrafficDescriptorConfig{MatchAll: true}, RouteSelectionDescriptors: []factory.RouteSelectionDescriptorConfig{{SSCMode: &ssc, PduSessionType: "IPV4"}}}}}
 	var err error
 	app.consumer, err = consumer.NewConsumer(app)
@@ -427,6 +427,33 @@ func TestUEPolicyStaleFailureAndAssociationGeneration(t *testing.T) {
 	p.HandleUEPolicyTransferFailure(a.ID, newer.Generation, notification)
 	active, _ = a.TransactionSnapshot()
 	require.NotNil(t, active)
+}
+
+func TestUEPolicyDisconnectStopsT3501AndDeleteRemovesAssociation(t *testing.T) {
+	p, a, amf, clock := deliveryFixture(t)
+	p.StartUEPolicyDelivery(a.ID)
+	tx, _ := a.TransactionSnapshot()
+	require.NotNil(t, tx)
+	uri := amf.server.URL + "/messages/1"
+	if tx.TransferURI != "" {
+		uri = tx.TransferURI
+	}
+	timer := clock.last(t)
+	p.HandleUEPolicyTransferFailure(a.ID, tx.Generation,
+		models.Amf_Comm_N1N2MsgTxfrFailureNotification{
+			N1n2MsgDataUri: uri,
+			Cause:          models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_RESPONDING,
+		})
+	require.True(t, timer.stopped.Load())
+	active, last := a.TransactionSnapshot()
+	require.Nil(t, active)
+	require.Equal(t, pcf_context.UEPolicyTransactionFailed, last.Status)
+	timer.callback() // callback already queued when the AMF reported failure
+	require.EqualValues(t, 1, amf.transfers.Load())
+	require.Nil(t, p.DeleteUEPolicyAssociation(a.ID))
+	_, live := p.Context().GetUEPolicyAssociation(a.ID)
+	require.False(t, live)
+	require.EqualValues(t, 1, amf.unsubscribes.Load())
 }
 
 func TestUEPolicyNegotiatedConnectivityTriggerResumesDeferredDelivery(t *testing.T) {

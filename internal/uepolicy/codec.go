@@ -1,9 +1,11 @@
 // Package uepolicy implements the Release 17 UE policy binary formats used by
-// PCF. It intentionally supports only the fixed URSP subset exposed by the
-// configuration package.
+// PCF. It supports URSP policy sections from UDR and an explicit local demo
+// subset exposed by the configuration package.
 package uepolicy
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -12,8 +14,145 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/free5gc/openapi/models"
+
 	"github.com/free5gc/pcf/pkg/factory"
 )
+
+// EncodeUDRManageCommand wraps the UE policy section contents stored by UDR
+// in the TS 24.501 management list. The UPSI is five octets: PLMN and UPSC.
+// Only sections for the configured home PLMN are delivered in this scope.
+func EncodeUDRManageCommand(pti byte, plmn factory.PLMNConfig, set *models.Udr_DR_UePolicySet) ([]byte, []uint16, error) {
+	return encodeUDRManageCommand(pti, plmn, set, nil, false)
+}
+
+// EncodeUDRDeltaCommand adds/updates the sections missing from the UE and
+// removes UE-reported UPSIs absent from the desired UDR set for this PLMN.
+// A nil command means that no management instruction is required.
+func EncodeUDRDeltaCommand(pti byte, plmn factory.PLMNConfig, set *models.Udr_DR_UePolicySet, held map[string]bool) ([]byte, []uint16, error) {
+	return encodeUDRManageCommand(pti, plmn, set, held, true)
+}
+
+func UPSIBelongsToPLMN(key string, plmn factory.PLMNConfig) (bool, error) {
+	identifier, err := base64.StdEncoding.Strict().DecodeString(key)
+	if err != nil || len(identifier) != 5 {
+		return false, fmt.Errorf("invalid UPSI %q", key)
+	}
+	encodedPLMN, err := encodePLMN(plmn)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(identifier[:3], encodedPLMN), nil
+}
+
+func encodeUDRManageCommand(pti byte, plmn factory.PLMNConfig, set *models.Udr_DR_UePolicySet, held map[string]bool, known bool) ([]byte, []uint16, error) {
+	if pti < 0x80 || pti > 0xfe {
+		return nil, nil, fmt.Errorf("invalid PCF PTI %d", pti)
+	}
+	if set == nil || (!known && len(set.UePolicySections) == 0) {
+		return nil, nil, fmt.Errorf("UDR UE policy set has no sections")
+	}
+	encodedPLMN, err := encodePLMN(plmn)
+	if err != nil {
+		return nil, nil, err
+	}
+	var keys []string
+	for key := range set.UePolicySections {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var instructions []byte
+	var upscs []uint16
+	seen := make(map[uint16]bool)
+	desired := make(map[string]bool)
+	for _, key := range keys {
+		section := set.UePolicySections[key]
+		if section.Upsi != key {
+			return nil, nil, fmt.Errorf("UDR UE policy section UPSI differs from map key")
+		}
+		upsi, err := base64.StdEncoding.Strict().DecodeString(key)
+		if err != nil || len(upsi) != 5 {
+			return nil, nil, fmt.Errorf("invalid UDR UPSI %q", key)
+		}
+		if !bytes.Equal(upsi[:3], encodedPLMN) {
+			continue
+		}
+		desired[key] = true
+		upsc := binary.BigEndian.Uint16(upsi[3:])
+		if seen[upsc] {
+			return nil, nil, fmt.Errorf("duplicate UDR UPSC %d", upsc)
+		}
+		seen[upsc] = true
+		contents, err := base64.StdEncoding.Strict().DecodeString(section.UePolicySectionInfo)
+		if err != nil || len(contents) == 0 {
+			return nil, nil, fmt.Errorf("invalid UDR section contents for UPSC %d", upsc)
+		}
+		// This implementation provisions URSP only. Reject other policy part
+		// types instead of silently forwarding an unsupported policy.
+		for remaining := contents; len(remaining) != 0; {
+			if len(remaining) < 4 {
+				return nil, nil, fmt.Errorf("truncated UDR section for UPSC %d", upsc)
+			}
+			n := int(binary.BigEndian.Uint16(remaining[:2]))
+			if n < 2 || n+2 > len(remaining) || remaining[2] != policyPartTypeURSP {
+				return nil, nil, fmt.Errorf("unsupported or malformed UDR policy part for UPSC %d", upsc)
+			}
+			remaining = remaining[n+2:]
+		}
+		if known && held[key] {
+			continue
+		}
+		instruction, err := length16(append(append([]byte{}, upsi[3:]...), contents...))
+		if err != nil {
+			return nil, nil, err
+		}
+		instructions = append(instructions, instruction...)
+		upscs = append(upscs, upsc)
+	}
+	if known {
+		var obsolete []string
+		for key := range held {
+			if !desired[key] {
+				obsolete = append(obsolete, key)
+			}
+		}
+		sort.Strings(obsolete)
+		for _, key := range obsolete {
+			upsi, err := base64.StdEncoding.Strict().DecodeString(key)
+			if err != nil || len(upsi) != 5 {
+				return nil, nil, fmt.Errorf("invalid UE-reported UPSI %q", key)
+			}
+			if !bytes.Equal(upsi[:3], encodedPLMN) {
+				continue
+			}
+			upsc := binary.BigEndian.Uint16(upsi[3:])
+			instruction, err := length16(upsi[3:]) // no contents means delete
+			if err != nil {
+				return nil, nil, err
+			}
+			instructions = append(instructions, instruction...)
+			upscs = append(upscs, upsc)
+		}
+	}
+	if len(upscs) == 0 {
+		if known {
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("UDR UE policy set has no sections for configured PLMN")
+	}
+	sublist, err := length16(append(encodedPLMN, instructions...))
+	if err != nil {
+		return nil, nil, err
+	}
+	list, err := length16(sublist)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(list)+2 > 65535 {
+		return nil, nil, fmt.Errorf("MANAGE UE POLICY COMMAND exceeds 65535 octets")
+	}
+	return append([]byte{pti, MessageTypeManageCommand}, list...), upscs, nil
+}
 
 const (
 	MessageTypeManageCommand  byte = 0x01
@@ -409,27 +548,69 @@ func uint16Bytes(length int) []byte {
 	return []byte{byte(length >> 8), byte(length)}
 }
 
-// ValidateReject correlates results with the immutable transmitted command,
-// not the current YAML. The MVP emits one PLMN sublist and one instruction.
-// D.6.2 figure D.6.2.4 numbers instructions starting at one.
+type CommandInstruction struct {
+	UPSI   string
+	PLMN   factory.PLMNConfig
+	UPSC   uint16
+	Order  uint16
+	Delete bool
+}
+
+// CommandInstructions reads the immutable command snapshot used for result
+// correlation and UDR UPSI writeback. This URSP subset emits one PLMN sublist.
+func CommandInstructions(command []byte) ([]CommandInstruction, error) {
+	if len(command) < 13 || command[1] != MessageTypeManageCommand || int(binary.BigEndian.Uint16(command[2:4])) != len(command)-4 || int(binary.BigEndian.Uint16(command[4:6])) != len(command)-6 {
+		return nil, fmt.Errorf("malformed UE policy command")
+	}
+	plmn, err := decodePLMN(command[6:9])
+	if err != nil {
+		return nil, err
+	}
+	var instructions []CommandInstruction
+	for remaining := command[9:]; len(remaining) != 0; {
+		if len(remaining) < 4 {
+			return nil, fmt.Errorf("truncated management instruction")
+		}
+		n := int(binary.BigEndian.Uint16(remaining[:2]))
+		if n < 2 || n+2 > len(remaining) {
+			return nil, fmt.Errorf("invalid management instruction length")
+		}
+		upsc := binary.BigEndian.Uint16(remaining[2:4])
+		upsi := append(append([]byte{}, command[6:9]...), remaining[2:4]...)
+		instructions = append(instructions, CommandInstruction{
+			UPSI: base64.StdEncoding.EncodeToString(upsi), PLMN: plmn,
+			UPSC: upsc, Order: uint16(len(instructions) + 1), Delete: n == 2,
+		})
+		remaining = remaining[2+n:]
+	}
+	if len(instructions) == 0 {
+		return nil, fmt.Errorf("empty management list")
+	}
+	return instructions, nil
+}
+
+// ValidateReject correlates every failed instruction with the transmitted
+// command. D.6.2 figure D.6.2.4 numbers instructions starting at one.
 func ValidateReject(response *Response, command []byte) error {
 	if response == nil || response.Type != MessageTypeManageReject || len(response.Results) == 0 {
 		return fmt.Errorf("missing reject results")
 	}
-	if len(command) < 13 || command[1] != MessageTypeManageCommand || command[0] != response.PTI {
+	if len(command) < 13 || command[0] != response.PTI {
 		return fmt.Errorf("reject does not identify the transmitted command")
 	}
-	plmn, err := decodePLMN(command[6:9])
+	instructions, err := CommandInstructions(command)
 	if err != nil {
 		return err
 	}
-	upsc := binary.BigEndian.Uint16(command[11:13])
-	if len(response.Results) != 1 {
-		return fmt.Errorf("fixed command contains only one instruction")
-	}
-	result := response.Results[0]
-	if result.PLMN != plmn || result.UPSC != upsc || result.FailedInstructionOrder != 1 {
-		return fmt.Errorf("reject PLMN, UPSC or failed instruction order does not match command")
+	for _, result := range response.Results {
+		order := int(result.FailedInstructionOrder)
+		if order < 1 || order > len(instructions) {
+			return fmt.Errorf("reject instruction order is out of range")
+		}
+		instruction := instructions[order-1]
+		if result.PLMN != instruction.PLMN || result.UPSC != instruction.UPSC {
+			return fmt.Errorf("reject PLMN, UPSC or failed instruction order does not match command")
+		}
 	}
 	return nil
 }

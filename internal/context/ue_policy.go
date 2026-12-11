@@ -82,20 +82,122 @@ type UEPolicyAssociation struct {
 	deliveryTimer         UEPolicyTimer
 	deliveryGeneration    uint64
 
-	ID              string
-	Generation      uint64
-	Request         models.Pcf_UEPolCtrl_PolicyAssociationRequest
-	SuppFeat        string
-	Triggers        []models.Pcf_UEPolCtrl_RequestTrigger
-	Pras            map[string]models.PresenceInfo
-	SubscriptionURI string
-	SubscriptionID  string
-	AMFURI          string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
-	Transaction     *UEPolicyTransaction
-	LastTransaction *UEPolicyTransaction
-	ptiCooldown     map[byte]time.Time
+	ID               string
+	Generation       uint64
+	Request          models.Pcf_UEPolCtrl_PolicyAssociationRequest
+	SuppFeat         string
+	Triggers         []models.Pcf_UEPolCtrl_RequestTrigger
+	Pras             map[string]models.PresenceInfo
+	SubscriptionURI  string
+	SubscriptionID   string
+	AMFURI           string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	Transaction      *UEPolicyTransaction
+	LastTransaction  *UEPolicyTransaction
+	UDRPolicySet     *models.Udr_DR_UePolicySet
+	UDRURI           string
+	UEStateKnown     bool
+	UEUPSIs          map[string]bool
+	ForceUPSIs       map[string]bool
+	pendingUPSIs     []string
+	pendingUPSISeq   uint64
+	pendingUPSIWrite bool
+	ptiCooldown      map[byte]time.Time
+}
+
+func (a *UEPolicyAssociation) SetUDRPolicySet(uri string, set *models.Udr_DR_UePolicySet) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.UDRURI = uri
+	a.UDRPolicySet = set
+}
+
+func (a *UEPolicyAssociation) GetUDRPolicySet() *models.Udr_DR_UePolicySet {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.UDRPolicySet
+}
+
+func (a *UEPolicyAssociation) GetUDRURI() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.UDRURI
+}
+
+func (a *UEPolicyAssociation) SetUEUPSIs(upsis map[string]bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.UEUPSIs = make(map[string]bool, len(upsis))
+	for key, present := range upsis {
+		if present {
+			a.UEUPSIs[key] = true
+		}
+	}
+	a.UEStateKnown = true
+}
+
+func (a *UEPolicyAssociation) GetUEUPSIs() (map[string]bool, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	copy := make(map[string]bool, len(a.UEUPSIs))
+	for key, present := range a.UEUPSIs {
+		copy[key] = present
+	}
+	return copy, a.UEStateKnown
+}
+
+func (a *UEPolicyAssociation) MarkForceUPSIs(keys []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ForceUPSIs == nil {
+		a.ForceUPSIs = make(map[string]bool)
+	}
+	for _, key := range keys {
+		a.ForceUPSIs[key] = true
+	}
+}
+
+func (a *UEPolicyAssociation) GetForceUPSIs() map[string]bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	copy := make(map[string]bool, len(a.ForceUPSIs))
+	for key, value := range a.ForceUPSIs {
+		copy[key] = value
+	}
+	return copy
+}
+
+func (a *UEPolicyAssociation) ClearForceUPSIs(keys []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, key := range keys {
+		delete(a.ForceUPSIs, key)
+	}
+}
+
+func (a *UEPolicyAssociation) SetPendingUPSIs(upsis []string) uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.pendingUPSISeq++
+	a.pendingUPSIs = append([]string(nil), upsis...)
+	a.pendingUPSIWrite = true
+	return a.pendingUPSISeq
+}
+
+func (a *UEPolicyAssociation) PendingUPSIs() ([]string, uint64, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return append([]string(nil), a.pendingUPSIs...), a.pendingUPSISeq, a.pendingUPSIWrite
+}
+
+func (a *UEPolicyAssociation) ClearPendingUPSIs(seq uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pendingUPSISeq == seq {
+		a.pendingUPSIWrite = false
+		a.pendingUPSIs = nil
+	}
 }
 
 func (a *UEPolicyAssociation) SetAMFSubscription(amfURI, location, id string) {
@@ -129,7 +231,10 @@ func (c *PCFContext) NewUEPolicyAssociation(
 ) *UEPolicyAssociation {
 	c.uePolicyAssociationMu.Lock()
 	defer c.uePolicyAssociationMu.Unlock()
-	// Only a live association of the same SUPI is reused. A deleted one that
+	// An association belongs to a SUPI and serving PLMN/SNPN. Concurrent
+	// 3GPP and non-3GPP access to the same PLMN uses the same AMF and
+	// association; different PLMNs can have separate associations.
+	// Only a live association of the same domain is reused. A deleted one that
 	// still waits for AMF unsubscribe compensation (UEPolicyCleanupPool) does
 	// not block a new association: the compensation stays addressable by its
 	// own ID, and notifications for its subscription reach a removed ID and
@@ -137,7 +242,8 @@ func (c *PCFContext) NewUEPolicyAssociation(
 	var existing *UEPolicyAssociation
 	c.UEPolicyAssociationPool.Range(func(_, value any) bool {
 		candidate := value.(*UEPolicyAssociation)
-		if candidate.PolicyAssociation().Request.Supi == req.Supi {
+		stored := candidate.PolicyAssociation().Request
+		if stored.Supi == req.Supi && reflect.DeepEqual(stored.ServingPlmn, req.ServingPlmn) {
 			existing = candidate
 			return false
 		}
@@ -165,7 +271,24 @@ func (c *PCFContext) NewUEPolicyAssociation(
 func (a *UEPolicyAssociation) MatchesRequest(req models.Pcf_UEPolCtrl_PolicyAssociationRequest) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return reflect.DeepEqual(a.Request, req)
+	stored := a.Request
+	// The generated Rel-17 model has one accessType field. TS 29.525 allows
+	// the same AMF to establish one association for both accesses; compare
+	// the remaining request fields and let MergeAccessType record both.
+	stored.AccessType, req.AccessType = "", ""
+	stored.UePolReq, req.UePolReq = "", ""
+	stored.RatType, req.RatType = "", ""
+	stored.UserLoc, req.UserLoc = nil, nil
+	stored.TimeZone, req.TimeZone = "", ""
+	return reflect.DeepEqual(stored, req)
+}
+
+func (a *UEPolicyAssociation) MergeAccessType(access models.AccessType) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.deleted && a.Request.AccessType != access {
+		a.Request.AccessType = "" // both or unknown in the Rel-17 model
+	}
 }
 
 func (a *UEPolicyAssociation) IsDeleted() bool {
@@ -560,8 +683,8 @@ func (a *UEPolicyAssociation) QueueDelivery(newProcedure bool) bool {
 	return true
 }
 
-// ClaimDelivery is called with deliveryMu held. A fixed policy is sent once;
-// only a previously deferred delivery may be retried, at most five attempts.
+// ClaimDelivery is called with deliveryMu held. Only a queued or deferred
+// delivery may be retried, at most five attempts per procedure.
 func (a *UEPolicyAssociation) ClaimDelivery() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -659,7 +782,8 @@ func (a *UEPolicyAssociation) FinishTransferFailure(generation uint64, uri, deta
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
 	active, _ := a.TransactionSnapshot()
-	if active == nil || active.Generation != generation || uri == "" || active.TransferURI == "" || active.TransferURI != uri {
+	if active == nil || active.Generation != generation || uri == "" ||
+		(active.TransferURI != "" && active.TransferURI != uri) {
 		return false
 	}
 	return a.finishTransaction(active.PTI, UEPolicyTransactionFailed, nil, detail, cooldown)

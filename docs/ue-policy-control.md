@@ -1,7 +1,16 @@
 # UE Policy Control (Release 17 initial scope)
 
-The PCF supports a fixed, non-roaming URSP policy and delivers it through
+The PCF supports subscriber-specific, non-roaming URSP policy and delivers it through
 `Namf_Communication`, rather than returning it in the Npcf Create response.
+
+By default, `ursp.enabled: true` reads the UE's `UEPolicySet` from UDR at
+`/nudr-dr/v2/policy-data/ues/{supi}/ue-policy-set` during Create. The
+`uePolicySections` map must contain a Base64 UPSI key and matching `upsi`
+value (three PLMN octets followed by two UPSC octets), plus a Base64
+`uePolicySectionInfo` value containing TS 24.501 UE policy section contents.
+This implementation delivers only URSP parts for the configured PLMN. A missing
+UDR document or malformed section fails Create; an existing document with no
+sections creates the association without an initial delivery.
 
 ## Configuration
 
@@ -11,11 +20,36 @@ Add `ursp` below `configuration` in `pcfcfg.yaml`:
 configuration:
   ursp:
     enabled: true
+    source: udr
     plmnId:
       mcc: "001"
       mnc: "01"
-    upsc: 1
     t3501: 30s
+    refreshInterval: 30s
+```
+
+`source: udr` is the default. The PCF polls UDR every `refreshInterval`
+(default 30 seconds) for each live
+association. A changed section starts a PCF-initiated delivery after the
+current T3501 procedure ends; PCF restart is not required. A local demo policy
+is read only at startup.
+
+UE policy associations and T3501 transactions remain in PCF memory. An actual
+PCF restart discards them; the AMF must establish a new association before
+delivery resumes. This change does not restore AM/SM policy contexts after a
+restart, including the SM policy `USER_UNKNOWN` case.
+
+The former fixed-policy example remains available only when `source: local`
+is explicitly selected for a demo. It uses one policy for every UE and is
+unsuitable for subscriber-specific provisioning:
+
+```yaml
+configuration:
+  ursp:
+    enabled: true
+    source: local
+    plmnId: {mcc: "001", mnc: "01"}
+    upsc: 1
     rules:
       - precedence: 10
         trafficDescriptor:
@@ -94,6 +128,17 @@ retries a transfer that the AMF rejected with a temporary 409 cause but without
 - Create persists and returns the association before delivery begins. Delivery
   then discovers the serving AMF, creates one UPDP N1 subscription, creates the
   transaction before transfer, and sends a multipart N1N2 Message Transfer.
+- A UE STATE INDICATION in `uePolReq` supplies the UPSIs actually stored by
+  the UE. The PCF adds missing sections and deletes UPSIs absent from the
+  desired UDR set for the configured PLMN. If no instruction is needed, it
+  creates no AMF N1 subscription or transaction.
+- COMPLETE records every successful instruction. On REJECT, only instructions
+  absent from the failure results are recorded as successful. The PCF PATCHes
+  the resulting UPSI list to UDR, including an empty list after all sections
+  are deleted.
+- The same SUPI on 3GPP and non-3GPP access in one serving PLMN shares one
+  association. Different serving PLMNs can have separate associations; the
+  current non-roaming URSP subset still provisions only `ursp.plmnId`.
 - If AMF rejects the transfer because registration or handover is ongoing
   (409 `TEMPORARY_REJECT_REGISTRATION_ONGOING`,
   `TEMPORARY_REJECT_HANDOVER_ONGOING` or `HIGHER_PRIORITY_REQUEST_ONGOING`),
@@ -110,6 +155,10 @@ retries a transfer that the AMF rejected with a temporary 409 cause but without
 - Complete, Reject, transfer failure and Delete stop T3501. Reject results are
   tracked per failed UPSC/instruction; instructions omitted from the result are
   not marked failed.
+- A UE disconnect stops an in-flight T3501 procedure when the AMF sends a
+  transfer-failure notification. Association cleanup occurs on AMF Delete;
+  a disconnect without that notification or Delete is not independently
+  detected by the PCF.
 - Delete first retires local delivery and stops timers. If a transfer to the AMF
   is already in flight, Delete waits for it without holding the PCF-wide
   association lock, so Create and Delete of other SUPIs are not delayed. A
@@ -136,10 +185,13 @@ The serving AMF must implement Release 17 UPDP transparent transport between
 Namf multipart N1 data and protected NAS UL/DL transport. PCF changes alone do
 not provide that AMF behavior or real-UE conformance.
 
-The fixed policy is limited to non-roaming, 3GPP access. The reference profile
-uses IPv4 and SSC mode 1. OS/application identifiers, IPv6, local address/port,
-FQDN and dynamic traffic descriptors, UDR or Webconsole policy updates, and
-SMF/UPF/RAN changes are not implemented.
+This implementation remains limited to non-roaming URSP for the configured
+PLMN. The reference profile uses IPv4 and SSC mode 1. The generated Rel-17
+API model has only `accessType`, so a dual-access association records an empty
+access type after the second Create rather than exposing an `accessTypes`
+array. OS/application identifiers, IPv6, local address/port, FQDN, other
+dynamic traffic descriptors, Webconsole policy editing, and SMF/UPF/RAN
+changes are outside this implementation.
 
 ## Metrics and logs
 

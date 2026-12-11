@@ -2,13 +2,14 @@ package factory
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
 func validURSPConfig() *URSPConfig {
 	ssc := uint8(1)
-	return &URSPConfig{
+	return &URSPConfig{Source: "local",
 		Enabled: true,
 		PlmnID:  PLMNConfig{MCC: "001", MNC: "01"},
 		Rules: []URSPRuleConfig{{
@@ -22,6 +23,18 @@ func validURSPConfig() *URSPConfig {
 
 func TestURSPConfigValidate(t *testing.T) {
 	require.NoError(t, validURSPConfig().Validate())
+}
+
+func TestURSPConfigDefaultsToSubscriberUDR(t *testing.T) {
+	cfg := validURSPConfig()
+	cfg.Source, cfg.Rules, cfg.UPSC = "", nil, 0
+	require.NoError(t, cfg.Validate())
+	cfg.Rules = validURSPConfig().Rules
+	require.ErrorContains(t, cfg.Validate(), "must be stored in UDR")
+	cfg.Rules = nil
+	require.Equal(t, DefaultURSPRefreshInterval, cfg.RefreshIntervalDuration())
+	cfg.RefreshInterval = -time.Second
+	require.ErrorContains(t, cfg.Validate(), "refreshInterval")
 }
 
 func TestURSPConfigRejectsDuplicateRulePrecedence(t *testing.T) {

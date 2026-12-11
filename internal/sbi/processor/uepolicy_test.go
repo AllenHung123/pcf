@@ -62,6 +62,36 @@ func validUEPolicyRequest() models.Pcf_UEPolCtrl_PolicyAssociationRequest {
 	}
 }
 
+func TestUEPolicyAssociationCreateAcrossAccesses(t *testing.T) {
+	p, _ := uePolicyProcessor(t)
+	request := validUEPolicyRequest()
+	request.AccessType = models.AccessType_3_GPP_ACCESS
+	request.RatType = models.RatType_NR
+	first, _, problem := p.CreateUEPolicyAssociation(request)
+	require.Nil(t, problem)
+	request.AccessType = models.AccessType_NON_3_GPP_ACCESS
+	request.RatType = models.RatType_WLAN
+	same, _, problem := p.CreateUEPolicyAssociation(request)
+	require.Nil(t, problem)
+	require.Same(t, first, same)
+	require.Empty(t, same.PolicyAssociation().Request.AccessType)
+	request.ServingPlmn = &models.PlmnIdNid{Mcc: "002", Mnc: "02"}
+	separate, _, problem := p.CreateUEPolicyAssociation(request)
+	require.Nil(t, problem)
+	require.NotEqual(t, first.ID, separate.ID)
+}
+
+func TestUEPolicyCreateRejectsMalformedUEState(t *testing.T) {
+	p, ctx := uePolicyProcessor(t)
+	request := validUEPolicyRequest()
+	request.UePolReq = "AQ=="
+	association, _, problem := p.CreateUEPolicyAssociation(request)
+	require.Nil(t, association)
+	require.NotNil(t, problem)
+	require.Equal(t, "INVALID_UE_POLICY_REQUEST", problem.Cause)
+	require.Zero(t, ctx.CountUEPolicyAssociations())
+}
+
 func TestUEPolicyAssociationLifecycle(t *testing.T) {
 	processor, _ := uePolicyProcessor(t)
 	association, created, problem := processor.CreateUEPolicyAssociation(validUEPolicyRequest())
@@ -225,7 +255,7 @@ func TestUEPolicyCreateSubscribesThenTransfersAndCleansUp(t *testing.T) {
 		},
 	}
 	ssc := uint8(1)
-	cfg := &factory.Config{Configuration: &factory.Configuration{URSP: &factory.URSPConfig{
+	cfg := &factory.Config{Configuration: &factory.Configuration{URSP: &factory.URSPConfig{Source: "local",
 		Enabled: true, PlmnID: factory.PLMNConfig{MCC: "001", MNC: "01"}, UPSC: 1, T3501: time.Hour,
 		Rules: []factory.URSPRuleConfig{{
 			TrafficDescriptor:         factory.URSPTrafficDescriptorConfig{MatchAll: true},

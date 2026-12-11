@@ -169,11 +169,16 @@ func (c *Configuration) validate() (bool, error) {
 // first UE policy control implementation. New traffic and route components
 // must be added explicitly; unsupported input is never widened to match-all.
 type URSPConfig struct {
-	Enabled bool             `yaml:"enabled"`
-	PlmnID  PLMNConfig       `yaml:"plmnId"`
-	UPSC    uint16           `yaml:"upsc"`
-	T3501   time.Duration    `yaml:"t3501,omitempty"`
-	Rules   []URSPRuleConfig `yaml:"rules"`
+	Enabled bool `yaml:"enabled"`
+	// Source selects UDR UEPolicySet (default) or the legacy local demo policy.
+	Source string        `yaml:"source,omitempty"`
+	PlmnID PLMNConfig    `yaml:"plmnId"`
+	UPSC   uint16        `yaml:"upsc"`
+	T3501  time.Duration `yaml:"t3501,omitempty"`
+	// RefreshInterval controls UDR polling for live UE policy associations.
+	// Zero uses DefaultURSPRefreshInterval.
+	RefreshInterval time.Duration    `yaml:"refreshInterval,omitempty"`
+	Rules           []URSPRuleConfig `yaml:"rules"`
 	// TemporaryRejectRetry is the delay before the PCF retries an
 	// N1N2MessageTransfer that the AMF rejected with a temporary 409 cause
 	// but without errInfo.retryAfter. Zero means DefaultTemporaryRejectRetry.
@@ -181,6 +186,15 @@ type URSPConfig struct {
 }
 
 const DefaultT3501 = 30 * time.Second
+
+const DefaultURSPRefreshInterval = 30 * time.Second
+
+func (c *URSPConfig) RefreshIntervalDuration() time.Duration {
+	if c == nil || c.RefreshInterval == 0 {
+		return DefaultURSPRefreshInterval
+	}
+	return c.RefreshInterval
+}
 
 // DefaultTemporaryRejectRetry is the local retry interval used when an AMF
 // rejects a transfer as temporary (e.g. TEMPORARY_REJECT_REGISTRATION_ONGOING)
@@ -254,14 +268,27 @@ func (c *URSPConfig) Validate() error {
 	if (len(c.PlmnID.MNC) != 2 && len(c.PlmnID.MNC) != 3) || !plmnDigits.MatchString(c.PlmnID.MNC) {
 		return fmt.Errorf("invalid URSP PLMN MNC %q: expected two or three digits", c.PlmnID.MNC)
 	}
-	if len(c.Rules) == 0 {
-		return fmt.Errorf("URSP is enabled but no rules are configured")
+	if c.Source != "" && c.Source != "udr" && c.Source != "local" {
+		return fmt.Errorf("invalid URSP source %q: expected udr or local", c.Source)
+	}
+	if c.Source != "local" {
+		if len(c.Rules) != 0 || c.UPSC != 0 {
+			return fmt.Errorf("URSP rules and UPSC must be stored in UDR when source is udr")
+		}
+	} else if len(c.Rules) == 0 {
+		return fmt.Errorf("local URSP source requires rules")
 	}
 	if c.T3501 < 0 {
 		return fmt.Errorf("URSP T3501 must be positive")
 	}
+	if c.RefreshInterval < 0 {
+		return fmt.Errorf("URSP refreshInterval must be positive")
+	}
 	if c.TemporaryRejectRetry < 0 {
 		return fmt.Errorf("URSP temporaryRejectRetry must be positive")
+	}
+	if c.Source != "local" {
+		return nil
 	}
 
 	rulePrecedence := make(map[uint8]struct{}, len(c.Rules))

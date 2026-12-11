@@ -106,6 +106,8 @@ func (s *nnrfService) SendSearchNFInstances(
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	param.TargetNfType = &targetNfType
 	param.RequesterNfType = &requestNfType
 	res, err := client.NFInstancesStoreApi.SearchNFInstances(ctx, &param)
@@ -126,8 +128,9 @@ func (s *nnrfService) SendSearchNFInstances(
 func (s *nnrfService) SendNFInstancesUDR(nrfUri, id string) string {
 	targetNfType := models.Nrf_NFMgmt_NFType_UDR
 	requestNfType := models.Nrf_NFMgmt_NFType_PCF
-	localVarOptionals := NFDisc.SearchNFInstancesRequest{
-		// 	DataSet: optional.NewInterface(models.Nrf_NFMgmt_DataSetId_SUBSCRIPTION),
+	localVarOptionals := NFDisc.SearchNFInstancesRequest{}
+	if id != "" {
+		localVarOptionals.Supi = &id
 	}
 
 	result, err := s.SendSearchNFInstances(nrfUri, targetNfType, requestNfType, localVarOptionals)
