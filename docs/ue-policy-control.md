@@ -12,6 +12,10 @@ This implementation delivers only URSP parts for the configured PLMN. A malforme
 section fails Create. An existing document with no sections intentionally
 selects no policy and never activates the fallback.
 
+Stock free5GC v4.3.0 UDR retains old UPSIs when a PUT omits the field.
+Clearing the last identifier requires the [UDR patch and MongoDB verification](../integration/udr-v4.3.0/README.md).
+PCF detects a failed clear by reading the document back.
+
 ## Configuration
 
 Add `ursp` below `configuration` in `pcfcfg.yaml`:

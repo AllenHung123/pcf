@@ -1,0 +1,36 @@
+--- a/internal/sbi/processor/default.go
++++ b/internal/sbi/processor/default.go
+@@ -19,6 +19,7 @@
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"go.mongodb.org/mongo-driver/bson"
++	"go.mongodb.org/mongo-driver/mongo/options"
+ 
+ 	"github.com/free5gc/openapi"
+ 	"github.com/free5gc/openapi/models"
+@@ -561,13 +562,22 @@
+ 	putData["ueId"] = ueId
+ 	filter := bson.M{"ueId": ueId}
+ 
+-	existed, err := mongoapi.RestfulAPIPutOne(collName, filter, putData)
++	// The UE policy PUT omits upsis when the UE holds no sections.
++	// A plain $set would leave the previous list in MongoDB.
++	update := bson.M{"$set": putData}
++	if _, present := putData["upsis"]; !present {
++		update["$unset"] = bson.M{"upsis": ""}
++	}
++	collection := mongoapi.Client.Database(p.Config().Configuration.Mongodb.Name).Collection(collName)
++	result, err := collection.UpdateOne(c.Request.Context(), filter, update, options.Update().SetUpsert(true))
+ 	if err != nil {
+ 		logger.DataRepoLog.Errorf("PolicyDataUesUeIdUePolicySetPutProcedure err: %+v", err)
+ 		c.Status(http.StatusInternalServerError)
+-	}
+-	if existed {
++		return
++	}
++	if result.MatchedCount != 0 {
+ 		c.Status(http.StatusNoContent)
++		return
+ 	}
+ 	c.JSON(http.StatusCreated, putData)
+ }
