@@ -9,7 +9,8 @@ import (
 
 func validURSPConfig() *URSPConfig {
 	ssc := uint8(1)
-	return &URSPConfig{Source: "local",
+	return &URSPConfig{
+		Source:  "local",
 		Enabled: true,
 		PlmnID:  PLMNConfig{MCC: "001", MNC: "01"},
 		Rules: []URSPRuleConfig{{
@@ -29,12 +30,28 @@ func TestURSPConfigDefaultsToSubscriberUDR(t *testing.T) {
 	cfg := validURSPConfig()
 	cfg.Source, cfg.Rules, cfg.UPSC = "", nil, 0
 	require.NoError(t, cfg.Validate())
+	require.False(t, cfg.UsesLocalRules())
+	cfg.UPSC = 1
+	require.ErrorContains(t, cfg.Validate(), "must be stored in UDR")
+	cfg.UPSC = 0
+	cfg.Source = "udr"
 	cfg.Rules = validURSPConfig().Rules
 	require.ErrorContains(t, cfg.Validate(), "must be stored in UDR")
 	cfg.Rules = nil
 	require.Equal(t, DefaultURSPRefreshInterval, cfg.RefreshIntervalDuration())
 	cfg.RefreshInterval = -time.Second
 	require.ErrorContains(t, cfg.Validate(), "refreshInterval")
+}
+
+func TestURSPConfigLegacyRules(t *testing.T) {
+	cfg := validURSPConfig()
+	cfg.Source = ""
+	require.NoError(t, cfg.Validate())
+	require.True(t, cfg.UsesLocalRules())
+	cfg.UPSC = 1
+	require.NoError(t, cfg.Validate())
+	cfg.Rules[0].TrafficDescriptor.MatchAll = false
+	require.ErrorContains(t, cfg.Validate(), "no supported traffic descriptor component")
 }
 
 func TestURSPConfigRejectsDuplicateRulePrecedence(t *testing.T) {
@@ -139,4 +156,15 @@ func TestURSPConfigRejectsInvalidComponents(t *testing.T) {
 			require.ErrorContains(t, cfg.Validate(), test.want)
 		})
 	}
+}
+
+func TestURSPFallbackValidation(t *testing.T) {
+	cfg := validURSPConfig()
+	cfg.Fallback = &URSPFallback{UPSC: 1, Rules: cfg.Rules}
+	require.ErrorContains(t, cfg.Validate(), "requires UDR mode")
+	cfg.Source, cfg.Rules = "", nil
+	require.NoError(t, cfg.Validate())
+	require.False(t, cfg.UsesLocalRules())
+	cfg.Fallback.Rules = nil
+	require.ErrorContains(t, cfg.Validate(), "invalid URSP fallback")
 }

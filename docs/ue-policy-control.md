@@ -3,14 +3,14 @@
 The PCF supports subscriber-specific, non-roaming URSP policy and delivers it through
 `Namf_Communication`, rather than returning it in the Npcf Create response.
 
-By default, `ursp.enabled: true` reads the UE's `UEPolicySet` from UDR at
+In UDR mode, the PCF reads the UE's `UEPolicySet` from UDR at
 `/nudr-dr/v2/policy-data/ues/{supi}/ue-policy-set` during Create. The
 `uePolicySections` map must contain a Base64 UPSI key and matching `upsi`
 value (three PLMN octets followed by two UPSC octets), plus a Base64
 `uePolicySectionInfo` value containing TS 24.501 UE policy section contents.
-This implementation delivers only URSP parts for the configured PLMN. A missing
-UDR document or malformed section fails Create; an existing document with no
-sections creates the association without an initial delivery.
+This implementation delivers only URSP parts for the configured PLMN. A malformed
+section fails Create. An existing document with no sections intentionally
+selects no policy and never activates the fallback.
 
 ## Configuration
 
@@ -28,7 +28,47 @@ configuration:
     refreshInterval: 30s
 ```
 
-`source: udr` is the default. The PCF polls UDR every `refreshInterval`
+When `source` is omitted or empty, a nonempty `rules` list selects local mode
+for compatibility with older configurations. Otherwise the default is UDR.
+An explicit `source: udr` rejects local rules and nonzero `upsc`.
+
+To use predefined rules for a known subscriber whose policy document is
+missing, add the optional `fallback` block under `configuration.ursp`.
+Keep the top-level `rules` and `upsc` out of UDR mode.
+
+```yaml
+configuration:
+  ursp:
+    enabled: true
+    source: udr
+    plmnId: {mcc: "001", mnc: "01"}
+    fallback:
+      upsc: 1
+      rules:
+        - precedence: 255
+          trafficDescriptor: {matchAll: true}
+          routeSelectionDescriptors:
+            - precedence: 1
+              sscMode: 1
+              pduSessionType: IPV4
+```
+
+TS 29.525 Rel-17 §4.2.2.2.1.0 permits predefined sections. This PCF uses
+a successful UDR AM policy lookup as evidence of a known subscriber when
+the UE policy GET reports 404 DATA_NOT_FOUND or UE_POLICY_NOT_FOUND.
+An unknown user gets 400 USER_UNKNOWN. Without a configured fallback,
+a missing policy document yields 400 ERROR_REQUEST_PARAMETERS. Transport
+failures and 5xx responses do not select defaults.
+
+After UE confirmation, refresh or Delete rechecks UDR. If the document
+is still missing, PCF sends the confirmed default section and UPSIs in a
+PUT with `If-None-Match: *`. The stored document then takes precedence
+over subsequent YAML changes. If provisioning has already created the
+document, PCF updates only UPSIs. On servers ignoring conditional PUT
+(including the free5GC v4.3.0 handler), a concurrent provisioning write
+between the final GET and PUT can still be overwritten.
+
+In UDR mode the PCF polls UDR every `refreshInterval`
 (default 30 seconds) for each live
 association. A changed section starts a PCF-initiated delivery after the
 current T3501 procedure ends; PCF restart is not required. A local demo policy
@@ -39,8 +79,7 @@ PCF restart discards them; the AMF must establish a new association before
 delivery resumes. This change does not restore AM/SM policy contexts after a
 restart, including the SM policy `USER_UNKNOWN` case.
 
-The former fixed-policy example remains available only when `source: local`
-is explicitly selected for a demo. It uses one policy for every UE and is
+This example explicitly selects `source: local` for a demo. It uses one policy for every UE and is
 unsuitable for subscriber-specific provisioning:
 
 ```yaml

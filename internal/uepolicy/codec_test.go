@@ -13,7 +13,8 @@ import (
 func uint8Ptr(value uint8) *uint8 { return &value }
 
 func testConfig() factory.URSPConfig {
-	return factory.URSPConfig{Source: "local",
+	return factory.URSPConfig{
+		Source:  "local",
 		Enabled: true,
 		PlmnID:  factory.PLMNConfig{MCC: "001", MNC: "01"},
 		UPSC:    1,

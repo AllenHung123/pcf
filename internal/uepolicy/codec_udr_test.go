@@ -4,8 +4,9 @@ import (
 	"encoding/base64"
 	"testing"
 
-	"github.com/free5gc/openapi/models"
 	"github.com/stretchr/testify/require"
+
+	"github.com/free5gc/openapi/models"
 )
 
 func TestEncodeUDRManageCommandUsesSubscriberSection(t *testing.T) {
@@ -43,10 +44,14 @@ func TestEncodeUDRDeltaAddsAndDeletesSections(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []bool{false, true}, []bool{instructions[0].Delete, instructions[1].Delete})
 	require.Equal(t, []string{upsi1, upsi2}, []string{instructions[0].UPSI, instructions[1].UPSI})
-	require.NoError(t, ValidateReject(&Response{PTI: 0x80, Type: MessageTypeManageReject,
-		Results: []ManagementResult{{PLMN: local.PlmnID, UPSC: 2, FailedInstructionOrder: 2}}}, got))
-	require.Error(t, ValidateReject(&Response{PTI: 0x80, Type: MessageTypeManageReject,
-		Results: []ManagementResult{{PLMN: local.PlmnID, UPSC: 1, FailedInstructionOrder: 2}}}, got))
+	require.NoError(t, ValidateReject(&Response{
+		PTI: 0x80, Type: MessageTypeManageReject,
+		Results: []ManagementResult{{PLMN: local.PlmnID, UPSC: 2, FailedInstructionOrder: 2}},
+	}, got))
+	require.Error(t, ValidateReject(&Response{
+		PTI: 0x80, Type: MessageTypeManageReject,
+		Results: []ManagementResult{{PLMN: local.PlmnID, UPSC: 1, FailedInstructionOrder: 2}},
+	}, got))
 	_, _, err = EncodeUDRDeltaCommand(0x80, local.PlmnID, set, map[string]bool{upsi1: true, upsi2: true})
 	require.NoError(t, err)
 	noCommand, _, err := EncodeUDRDeltaCommand(0x80, local.PlmnID, set, map[string]bool{upsi1: true})

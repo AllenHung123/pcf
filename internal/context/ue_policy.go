@@ -119,6 +119,15 @@ func (a *UEPolicyAssociation) GetUDRPolicySet() *models.Udr_DR_UePolicySet {
 	return a.UDRPolicySet
 }
 
+// UpdateUDRURI changes the endpoint independently of in-flight policy sections.
+func (a *UEPolicyAssociation) UpdateUDRURI(previous, uri string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.deleted && a.UDRURI == previous {
+		a.UDRURI = uri
+	}
+}
+
 func (a *UEPolicyAssociation) GetUDRURI() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -140,11 +149,11 @@ func (a *UEPolicyAssociation) SetUEUPSIs(upsis map[string]bool) {
 func (a *UEPolicyAssociation) GetUEUPSIs() (map[string]bool, bool) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	copy := make(map[string]bool, len(a.UEUPSIs))
+	snapshot := make(map[string]bool, len(a.UEUPSIs))
 	for key, present := range a.UEUPSIs {
-		copy[key] = present
+		snapshot[key] = present
 	}
-	return copy, a.UEStateKnown
+	return snapshot, a.UEStateKnown
 }
 
 func (a *UEPolicyAssociation) MarkForceUPSIs(keys []string) {
@@ -161,11 +170,11 @@ func (a *UEPolicyAssociation) MarkForceUPSIs(keys []string) {
 func (a *UEPolicyAssociation) GetForceUPSIs() map[string]bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	copy := make(map[string]bool, len(a.ForceUPSIs))
+	snapshot := make(map[string]bool, len(a.ForceUPSIs))
 	for key, value := range a.ForceUPSIs {
-		copy[key] = value
+		snapshot[key] = value
 	}
-	return copy
+	return snapshot
 }
 
 func (a *UEPolicyAssociation) ClearForceUPSIs(keys []string) {
@@ -213,6 +222,12 @@ func (a *UEPolicyAssociation) SetAMFSubscription(amfURI, location, id string) {
 	a.UpdatedAt = time.Now()
 }
 
+func (a *UEPolicyAssociation) SUPI() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.Request.Supi
+}
+
 func (a *UEPolicyAssociation) AMFSubscription() (amfURI, id, supi, servingNFID string) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -223,6 +238,23 @@ func (a *UEPolicyAssociation) MatchesSubscription(id string) bool {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return !a.deleted && id != "" && id == a.SubscriptionID
+}
+
+// FindUEPolicyAssociation uses the same subscriber and serving domain as Create.
+func (c *PCFContext) FindUEPolicyAssociation(
+	req models.Pcf_UEPolCtrl_PolicyAssociationRequest,
+) *UEPolicyAssociation {
+	var existing *UEPolicyAssociation
+	c.UEPolicyAssociationPool.Range(func(_, value any) bool {
+		candidate := value.(*UEPolicyAssociation)
+		stored := candidate.PolicyAssociation().Request
+		if stored.Supi == req.Supi && reflect.DeepEqual(stored.ServingPlmn, req.ServingPlmn) {
+			existing = candidate
+			return false
+		}
+		return true
+	})
+	return existing
 }
 
 func (c *PCFContext) NewUEPolicyAssociation(
@@ -239,16 +271,7 @@ func (c *PCFContext) NewUEPolicyAssociation(
 	// not block a new association: the compensation stays addressable by its
 	// own ID, and notifications for its subscription reach a removed ID and
 	// are acknowledged as stale.
-	var existing *UEPolicyAssociation
-	c.UEPolicyAssociationPool.Range(func(_, value any) bool {
-		candidate := value.(*UEPolicyAssociation)
-		stored := candidate.PolicyAssociation().Request
-		if stored.Supi == req.Supi && reflect.DeepEqual(stored.ServingPlmn, req.ServingPlmn) {
-			existing = candidate
-			return false
-		}
-		return true
-	})
+	existing := c.FindUEPolicyAssociation(req)
 	if existing != nil {
 		return existing
 	}
@@ -422,9 +445,25 @@ func (a *UEPolicyAssociation) FinishTransaction(
 	detail string,
 	cooldown time.Duration,
 ) bool {
+	return a.FinishTransactionWithResult(pti, status, failed, detail, cooldown, nil)
+}
+
+// FinishTransactionWithResult keeps StopDelivery from returning before the
+// winning response publishes its pending UPSIs. record must not perform I/O
+// or acquire deliveryMu, which Delete holds while waiting for sendMu.
+func (a *UEPolicyAssociation) FinishTransactionWithResult(
+	pti byte, status UEPolicyTransactionStatus, failed []UEPolicyInstructionResult,
+	detail string, cooldown time.Duration, record func(),
+) bool {
 	a.sendMu.Lock()
 	defer a.sendMu.Unlock()
-	return a.finishTransaction(pti, status, failed, detail, cooldown)
+	if !a.finishTransaction(pti, status, failed, detail, cooldown) {
+		return false
+	}
+	if record != nil {
+		record()
+	}
+	return true
 }
 
 func (a *UEPolicyAssociation) finishTransaction(pti byte, status UEPolicyTransactionStatus,

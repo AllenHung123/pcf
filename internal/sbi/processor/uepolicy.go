@@ -45,9 +45,10 @@ func (p *Processor) CreateUEPolicyAssociation(
 	}
 	var udrSet *models.Udr_DR_UePolicySet
 	var udrURI string
-	if config := p.uePolicyConfig(); config != nil && config.Enabled && config.Source != "local" {
+	if config := p.uePolicyConfig(); config != nil && config.Enabled && !config.UsesLocalRules() {
 		var problem *models.ProblemDetails
-		udrSet, udrURI, problem = p.readUEPolicySet(request.Supi, config.PlmnID)
+		existing := p.Context().FindUEPolicyAssociation(request)
+		udrSet, udrURI, problem = p.readUEPolicySet(request.Supi, config.PlmnID, existing)
 		if problem != nil {
 			return nil, nil, problem
 		}
@@ -76,7 +77,8 @@ func (p *Processor) CreateUEPolicyAssociation(
 			if oldSet != nil && !reflect.DeepEqual(oldSet.UePolicySections, udrSet.UePolicySections) {
 				var changed []string
 				for key, section := range udrSet.UePolicySections {
-					if prior, exists := oldSet.UePolicySections[key]; !exists || prior.UePolicySectionInfo != section.UePolicySectionInfo {
+					prior, exists := oldSet.UePolicySections[key]
+					if !exists || prior.UePolicySectionInfo != section.UePolicySectionInfo {
 						changed = append(changed, key)
 					}
 				}
@@ -87,8 +89,12 @@ func (p *Processor) CreateUEPolicyAssociation(
 				held, known := association.GetUEUPSIs()
 				if !known || !reflect.DeepEqual(oldSet.UePolicySections, udrSet.UePolicySections) {
 					association.QueueDelivery(true)
-				} else if command, _, err := uepolicy.EncodeUDRDeltaCommand(0x80, p.uePolicyConfig().PlmnID, udrSet, plannedUEUPSIs(held, association.GetForceUPSIs())); err == nil && command != nil {
-					association.QueueDelivery(true)
+				} else {
+					plan := plannedUEUPSIs(held, association.GetForceUPSIs())
+					command, _, err := uepolicy.EncodeUDRDeltaCommand(0x80, p.uePolicyConfig().PlmnID, udrSet, plan)
+					if err == nil && command != nil {
+						association.QueueDelivery(true)
+					}
 				}
 			}
 		}
@@ -242,6 +248,12 @@ func (p *Processor) DeleteUEPolicyAssociation(id string) *models.ProblemDetails 
 	if liveExists && live == association {
 		p.Context().RetireUEPolicyAssociation(association)
 	}
+	// The association is no longer visible to refresh. Persist the last UE
+	// result before its pending writeback can be discarded with cleanup.
+	p.flushUEPolicyUPSIsLocked(association)
+	if _, _, pending := association.PendingUPSIs(); pending {
+		logger.CallbackLog.Warnf("UE policy association %s: UPSI writeback is still pending at deletion", id)
+	}
 	amfURI, subscriptionID, supi, servingNFID := association.AMFSubscription()
 	if subscriptionID == "" && association.SubscriptionUncertain() {
 		// The N1N2MessageSubscribe outcome is unknown and no subscription ID was
@@ -283,31 +295,88 @@ func (p *Processor) uePolicyConfig() *factory.URSPConfig {
 	return config.Configuration.URSP
 }
 
-func (p *Processor) readUEPolicySet(supi string, plmn factory.PLMNConfig) (*models.Udr_DR_UePolicySet, string, *models.ProblemDetails) {
+func (p *Processor) cachedUEPolicyUDR(supi string, association *pcf_context.UEPolicyAssociation) string {
+	if association != nil {
+		if uri := association.GetUDRURI(); uri != "" {
+			return uri
+		}
+	}
+	if value, ok := p.Context().UePool.Load(supi); ok {
+		ue := value.(*pcf_context.UeContext)
+		ue.AMPolicyMu.RLock()
+		defer ue.AMPolicyMu.RUnlock()
+		return ue.UdrUri
+	}
+	return ""
+}
+
+func (p *Processor) readUEPolicySet(
+	supi string, plmn factory.PLMNConfig, association *pcf_context.UEPolicyAssociation,
+) (*models.Udr_DR_UePolicySet, string, *models.ProblemDetails) {
 	if p.Consumer() == nil {
 		return nil, "", uePolicyProblem(http.StatusServiceUnavailable, "UDR_QUERY_FAILURE", "UDR consumer is unavailable")
 	}
-	udrURI := p.getUdrUri(&pcf_context.UeContext{Supi: supi})
+	cached := p.cachedUEPolicyUDR(supi, association)
+	udrURI := cached
+	if udrURI == "" {
+		udrURI = p.Consumer().SendNFInstancesUDR(p.Context().NrfUri, supi)
+	}
 	if udrURI == "" {
 		return nil, "", uePolicyProblem(http.StatusBadGateway, "UDR_DISCOVERY_FAILURE", "no UDR found for SUPI")
 	}
 	set, pd, err := p.Consumer().GetUEPolicySet(udrURI, supi)
+	// Rediscover once on endpoint failure. A missing document is a valid
+	// subscriber result, not a reason to try another UDR.
+	if cached != "" && (err != nil || (pd != nil && pd.Status >= http.StatusInternalServerError)) {
+		if next := p.Consumer().SendNFInstancesUDR(p.Context().NrfUri, supi); next != "" && next != cached {
+			udrURI = next
+			set, pd, err = p.Consumer().GetUEPolicySet(udrURI, supi)
+		}
+	}
 	if err != nil {
 		return nil, "", uePolicyProblem(http.StatusBadGateway, "UDR_QUERY_FAILURE", err.Error())
 	}
 	if pd != nil {
-		if pd.Status == http.StatusNotFound {
-			return nil, "", uePolicyProblem(http.StatusNotFound, "UE_POLICY_NOT_FOUND", "UDR has no UE policy set for SUPI")
+		if pd.Cause == "USER_UNKNOWN" || pd.Cause == "UNKNOWN_UE" || pd.Cause == "USER_NOT_FOUND" {
+			return nil, "", uePolicyProblem(http.StatusBadRequest, "USER_UNKNOWN", "unknown SUPI")
 		}
-		return nil, "", uePolicyProblem(http.StatusBadGateway, "UDR_QUERY_FAILURE", pd.Detail)
+		if !missingPolicyDocument(pd) {
+			return nil, "", uePolicyProblem(http.StatusBadGateway, "UDR_QUERY_FAILURE", pd.Detail)
+		}
+		f := p.uePolicyConfig().Fallback
+		if f == nil {
+			return nil, "", uePolicyProblem(http.StatusBadRequest, "ERROR_REQUEST_PARAMETERS",
+				"no UE policy set or configured fallback")
+		}
+		// A missing policy document alone does not establish subscriber identity.
+		am, problem, lookupErr := p.Consumer().GetAccessAndMobilityPolicyData(
+			&pcf_context.UeContext{Supi: supi, UdrUri: udrURI})
+		if problem != nil && (problem.Status == http.StatusNotFound || problem.Cause == "USER_UNKNOWN") {
+			return nil, "", uePolicyProblem(http.StatusBadRequest, "USER_UNKNOWN", "no AM data for SUPI")
+		}
+		if lookupErr != nil || problem != nil || am == nil {
+			return nil, "", uePolicyProblem(http.StatusBadGateway, "UDR_QUERY_FAILURE", "AM data lookup failed")
+		}
+		set, err = uepolicy.FallbackPolicySet(plmn, *f)
+		if err != nil {
+			return nil, "", uePolicyProblem(http.StatusInternalServerError, "SYSTEM_FAILURE", err.Error())
+		}
 	}
 	if set == nil {
-		return nil, "", uePolicyProblem(http.StatusNotFound, "UE_POLICY_NOT_FOUND", "UDR has no UE policy set for SUPI")
+		return nil, "", uePolicyProblem(http.StatusBadGateway, "UDR_QUERY_FAILURE", "empty UDR response")
 	}
 	if _, _, err := uepolicy.EncodeUDRDeltaCommand(0x80, plmn, set, map[string]bool{}); err != nil {
 		return nil, "", uePolicyProblem(http.StatusUnprocessableEntity, "INVALID_UE_POLICY_SET", err.Error())
 	}
+	if association != nil && cached != udrURI {
+		association.UpdateUDRURI(cached, udrURI)
+	}
 	return set, udrURI, nil
+}
+
+func missingPolicyDocument(pd *models.ProblemDetails) bool {
+	return pd != nil && pd.Status == http.StatusNotFound &&
+		(pd.Cause == "DATA_NOT_FOUND" || pd.Cause == "UE_POLICY_NOT_FOUND")
 }
 
 // RefreshUEPolicyAssociation is the PCF-initiated update entry point. A
@@ -315,7 +384,7 @@ func (p *Processor) readUEPolicySet(supi string, plmn factory.PLMNConfig) (*mode
 // T3501 procedure untouched and can be retried after that procedure ends.
 func (p *Processor) RefreshUEPolicyAssociation(id string) *models.ProblemDetails {
 	config := p.uePolicyConfig()
-	if config == nil || !config.Enabled || config.Source == "local" {
+	if config == nil || !config.Enabled || config.UsesLocalRules() {
 		return nil
 	}
 	association, ok := p.Context().GetUEPolicyAssociation(id)
@@ -324,7 +393,7 @@ func (p *Processor) RefreshUEPolicyAssociation(id string) *models.ProblemDetails
 	}
 	p.flushUEPolicyUPSIs(association)
 	request := association.PolicyAssociation().Request
-	set, udrURI, problem := p.readUEPolicySet(request.Supi, config.PlmnID)
+	set, udrURI, problem := p.readUEPolicySet(request.Supi, config.PlmnID, association)
 	if problem != nil {
 		return problem
 	}
@@ -400,10 +469,10 @@ func (p *Processor) initializeUEPolicyDelivery(
 		return uePolicyProblem(http.StatusInternalServerError, "SYSTEM_FAILURE", "association request is unavailable")
 	}
 	// Resolve and validate the subscriber's policy before creating a remote
-	// AMF subscription. Never fall back to shared YAML rules on the UDR path.
+	// AMF subscription.
 	var encode func(byte) ([]byte, error)
 	var upscs []uint16
-	if config.Source == "local" {
+	if config.UsesLocalRules() {
 		upscs = []uint16{config.UPSC}
 		encode = func(pti byte) ([]byte, error) { return uepolicy.EncodeManageCommand(pti, config) }
 	} else {
@@ -411,7 +480,7 @@ func (p *Processor) initializeUEPolicyDelivery(
 		if set == nil {
 			var problem *models.ProblemDetails
 			var udrURI string
-			set, udrURI, problem = p.readUEPolicySet(request.Supi, config.PlmnID)
+			set, udrURI, problem = p.readUEPolicySet(request.Supi, config.PlmnID, association)
 			if problem != nil {
 				return problem
 			}
@@ -638,18 +707,20 @@ func (p *Processor) HandleUEPolicyN1Response(id, subscriptionID string, payload 
 			})
 		}
 	}
-	if association.FinishTransaction(response.PTI, status, failed, "", duration) {
+	record := func() {
+		if config := p.uePolicyConfig(); config != nil && !config.UsesLocalRules() {
+			p.recordUEPolicyResult(association, active, response)
+		}
+	}
+	if association.FinishTransactionWithResult(response.PTI, status, failed, "", duration, record) {
 		business.IncUEPolicyDelivery(business.ResultOf(string(status)))
-		_, _, supi, _ := association.AMFSubscription()
+		supi := association.SUPI()
 		if status == pcf_context.UEPolicyTransactionComplete {
 			logger.CallbackLog.Infof("UE policy association %s (SUPI %s): MANAGE UE POLICY COMPLETE received for PTI %d",
 				id, supi, response.PTI)
 		} else {
 			logger.CallbackLog.Infof("UE policy association %s (SUPI %s): MANAGE UE POLICY COMMAND REJECT received "+
 				"for PTI %d: %s", id, supi, response.PTI, formatUEPolicyResults(failed))
-		}
-		if config := p.uePolicyConfig(); config != nil && config.Source != "local" {
-			p.recordUEPolicyResult(association, active, response)
 		}
 	}
 	return nil
@@ -663,7 +734,7 @@ func (p *Processor) recordUEPolicyResult(association *pcf_context.UEPolicyAssoci
 		logger.CallbackLog.Errorf("UE policy result: %v", err)
 		return
 	}
-	held, known := association.GetUEUPSIs()
+	held, _ := association.GetUEUPSIs()
 	if set := association.GetUDRPolicySet(); set != nil {
 		for _, key := range set.Upsis {
 			own, err := uepolicy.UPSIBelongsToPLMN(key, p.uePolicyConfig().PlmnID)
@@ -671,7 +742,7 @@ func (p *Processor) recordUEPolicyResult(association *pcf_context.UEPolicyAssoci
 				logger.CallbackLog.Warnf("UDR returned invalid UPSI %q: %v", key, err)
 				continue
 			}
-			if !own || !known {
+			if !own {
 				held[key] = true
 			}
 		}
@@ -699,13 +770,18 @@ func (p *Processor) recordUEPolicyResult(association *pcf_context.UEPolicyAssoci
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	// Refresh and Delete handle UDR I/O outside the N1 callback.
 	association.SetPendingUPSIs(keys)
-	p.flushUEPolicyUPSIs(association)
 }
 
 func (p *Processor) flushUEPolicyUPSIs(association *pcf_context.UEPolicyAssociation) {
 	association.LockDelivery()
 	defer association.UnlockDelivery()
+	p.flushUEPolicyUPSIsLocked(association)
+}
+
+// flushUEPolicyUPSIsLocked requires the association delivery lock.
+func (p *Processor) flushUEPolicyUPSIsLocked(association *pcf_context.UEPolicyAssociation) {
 	keys, seq, pending := association.PendingUPSIs()
 	if !pending {
 		return
@@ -715,12 +791,58 @@ func (p *Processor) flushUEPolicyUPSIs(association *pcf_context.UEPolicyAssociat
 		logger.CallbackLog.Errorf("UE policy result: UDR URI is missing for %s", association.ID)
 		return
 	}
-	_, _, supi, _ := association.AMFSubscription()
+	supi := association.SUPI()
+	if f := p.uePolicyConfig().Fallback; f != nil {
+		if handled, err := p.saveConfirmedFallback(association, uri, supi, keys, *f); handled {
+			if err != nil {
+				logger.CallbackLog.Errorf("UE policy fallback write for %s failed: %v", supi, err)
+			} else {
+				association.ClearPendingUPSIs(seq)
+			}
+			return
+		}
+	}
 	if pd, err := p.Consumer().UpdateUEPolicyUPSIs(uri, supi, keys); err != nil || pd != nil {
 		logger.CallbackLog.Errorf("UE policy result: UDR UPSI update for %s failed: %v %+v", supi, err, pd)
 	} else {
 		association.ClearPendingUPSIs(seq)
 	}
+}
+
+// A PATCH cannot create a missing document. Recheck before storing the
+// confirmed default so a newly provisioned policy takes priority.
+func (p *Processor) saveConfirmedFallback(a *pcf_context.UEPolicyAssociation,
+	uri, supi string, keys []string, f factory.URSPFallback,
+) (bool, error) {
+	set := a.GetUDRPolicySet()
+	if set == nil || len(keys) == 0 {
+		return false, nil
+	}
+	fallback, err := uepolicy.FallbackPolicySet(p.uePolicyConfig().PlmnID, f)
+	if err != nil {
+		return true, err
+	}
+	if !reflect.DeepEqual(set.UePolicySections, fallback.UePolicySections) {
+		return false, nil
+	}
+	for _, key := range keys {
+		if _, ok := fallback.UePolicySections[key]; !ok {
+			continue
+		}
+		_, pd, err := p.Consumer().GetUEPolicySet(uri, supi)
+		if err != nil {
+			return true, err
+		}
+		if pd == nil {
+			return false, nil
+		}
+		if !missingPolicyDocument(pd) {
+			return true, fmt.Errorf("UDR read failed: %d %s", pd.Status, pd.Cause)
+		}
+		fallback.Upsis = keys
+		return true, p.Consumer().CreateFallbackPolicySet(uri, supi, fallback)
+	}
+	return false, nil
 }
 
 // formatUEPolicyResults prints the UE policy section management result

@@ -170,7 +170,7 @@ func (c *Configuration) validate() (bool, error) {
 // must be added explicitly; unsupported input is never widened to match-all.
 type URSPConfig struct {
 	Enabled bool `yaml:"enabled"`
-	// Source selects UDR UEPolicySet (default) or the legacy local demo policy.
+	// Source overrides the default inferred from Rules.
 	Source string        `yaml:"source,omitempty"`
 	PlmnID PLMNConfig    `yaml:"plmnId"`
 	UPSC   uint16        `yaml:"upsc"`
@@ -179,6 +179,7 @@ type URSPConfig struct {
 	// Zero uses DefaultURSPRefreshInterval.
 	RefreshInterval time.Duration    `yaml:"refreshInterval,omitempty"`
 	Rules           []URSPRuleConfig `yaml:"rules"`
+	Fallback        *URSPFallback    `yaml:"fallback,omitempty"`
 	// TemporaryRejectRetry is the delay before the PCF retries an
 	// N1N2MessageTransfer that the AMF rejected with a temporary 409 cause
 	// but without errInfo.retryAfter. Zero means DefaultTemporaryRejectRetry.
@@ -258,6 +259,18 @@ var (
 	dnnLabel   = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
 )
 
+// URSPFallback applies only to known subscribers without a UE policy document.
+type URSPFallback struct {
+	UPSC  uint16           `yaml:"upsc"`
+	Rules []URSPRuleConfig `yaml:"rules"`
+}
+
+// UsesLocalRules preserves legacy configurations that specified rules before
+// source was introduced. An explicit source always takes precedence.
+func (c *URSPConfig) UsesLocalRules() bool {
+	return c.Source == "local" || (c.Source == "" && len(c.Rules) > 0)
+}
+
 func (c *URSPConfig) Validate() error {
 	if c == nil || !c.Enabled {
 		return nil
@@ -271,12 +284,21 @@ func (c *URSPConfig) Validate() error {
 	if c.Source != "" && c.Source != "udr" && c.Source != "local" {
 		return fmt.Errorf("invalid URSP source %q: expected udr or local", c.Source)
 	}
-	if c.Source != "local" {
+	if !c.UsesLocalRules() {
 		if len(c.Rules) != 0 || c.UPSC != 0 {
 			return fmt.Errorf("URSP rules and UPSC must be stored in UDR when source is udr")
 		}
 	} else if len(c.Rules) == 0 {
 		return fmt.Errorf("local URSP source requires rules")
+	}
+	if f := c.Fallback; f != nil {
+		if c.UsesLocalRules() {
+			return fmt.Errorf("URSP fallback requires UDR mode")
+		}
+		local := URSPConfig{Enabled: true, Source: "local", PlmnID: c.PlmnID, UPSC: f.UPSC, Rules: f.Rules}
+		if err := local.Validate(); err != nil {
+			return fmt.Errorf("invalid URSP fallback: %w", err)
+		}
 	}
 	if c.T3501 < 0 {
 		return fmt.Errorf("URSP T3501 must be positive")
@@ -287,7 +309,7 @@ func (c *URSPConfig) Validate() error {
 	if c.TemporaryRejectRetry < 0 {
 		return fmt.Errorf("URSP temporaryRejectRetry must be positive")
 	}
-	if c.Source != "local" {
+	if !c.UsesLocalRules() {
 		return nil
 	}
 

@@ -3,10 +3,6 @@ package consumer
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,8 +18,7 @@ import (
 )
 
 // GetUEPolicySet reads the subscriber-specific UE policy document. A missing
-// document is distinct from a transport failure and never permits a shared
-// local policy to be delivered on the UDR path.
+// document is distinct from a transport failure.
 func (s *nudrService) GetUEPolicySet(uri, supi string) (*models.Udr_DR_UePolicySet, *models.ProblemDetails, error) {
 	if uri == "" || supi == "" {
 		return nil, nil, errors.New("UDR URI and SUPI are required")
@@ -34,7 +29,8 @@ func (s *nudrService) GetUEPolicySet(uri, supi string) (*models.Udr_DR_UePolicyS
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	resp, err := s.getDataSubscription(uri).UEPolicySetDocumentApi.ReadUEPolicySet(ctx, &DR.ReadUEPolicySetRequest{UeId: &supi})
+	resp, err := s.getDataSubscription(uri).UEPolicySetDocumentApi.ReadUEPolicySet(ctx,
+		&DR.ReadUEPolicySetRequest{UeId: &supi})
 	if err == nil {
 		if resp == nil {
 			return nil, nil, errors.New("UDR returned an empty UE policy response")
@@ -49,8 +45,28 @@ func (s *nudrService) GetUEPolicySet(uri, supi string) (*models.Udr_DR_UePolicyS
 	return nil, nil, err
 }
 
-// UpdateUEPolicyUPSIs records the sections confirmed by the UE using the
-// existing Nudr_DataRepository PATCH operation.
+// CreateFallbackPolicySet stores the confirmed section only if provisioning
+// has not already created a subscriber policy. Keep If-None-Match off shared clients.
+func (s *nudrService) CreateFallbackPolicySet(uri, supi string, set *models.Udr_DR_UePolicySet) error {
+	ctx, pd, err := s.consumer.Context().GetTokenCtx(models.Nrf_NFMgmt_ServiceName_NUDR_DR, models.Nrf_NFMgmt_NFType_UDR)
+	if err != nil {
+		return err
+	}
+	if pd != nil {
+		return errors.New(pd.Cause)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cfg := DR.NewConfiguration()
+	cfg.SetBasePath(uri)
+	cfg.SetMetrics(sbi_metrics.SbiMetricHook)
+	cfg.AddDefaultHeader("If-None-Match", "*")
+	_, err = DR.NewAPIClient(cfg).UEPolicySetDocumentApi.CreateOrReplaceUEPolicySet(ctx,
+		&DR.CreateOrReplaceUEPolicySetRequest{UeId: &supi, RequestBody: set})
+	return err
+}
+
+// UpdateUEPolicyUPSIs records the sections confirmed by the UE.
 func (s *nudrService) UpdateUEPolicyUPSIs(uri, supi string, upsis []string) (*models.ProblemDetails, error) {
 	if uri == "" || supi == "" {
 		return nil, errors.New("UDR URI and SUPI are required")
@@ -62,36 +78,34 @@ func (s *nudrService) UpdateUEPolicyUPSIs(uri, supi string, upsis []string) (*mo
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if len(upsis) == 0 {
-		// The generated PATCH model omits an empty slice. Send the same
-		// Nudr PATCH with an explicit empty JSON array to clear the last UPSI.
-		cfg := DR.NewConfiguration()
-		cfg.SetBasePath(uri)
-		cfg.SetMetrics(sbi_metrics.SbiMetricHook)
-		path := strings.TrimRight(uri, "/") + "/policy-data/ues/" + url.PathEscape(supi) + "/ue-policy-set"
-		req, err := openapi.PrepareRequest(ctx, cfg, path, http.MethodPatch,
-			map[string]any{"upsis": []string{}},
-			map[string]string{"Content-Type": "application/json", "Accept": "application/problem+json"},
-			url.Values{}, url.Values{}, "", "", nil)
+		// UePolicySetPatch.upsis requires at least one item. PUT the complete
+		// document without upsis, then check that the UDR removed the field.
+		set, readProblem, readErr := s.GetUEPolicySet(uri, supi)
+		if readErr != nil || readProblem != nil {
+			return readProblem, readErr
+		}
+		if set == nil {
+			return nil, errors.New("UDR returned an empty UE policy set")
+		}
+		set.Upsis = nil
+		_, err = s.getDataSubscription(uri).UEPolicySetDocumentApi.CreateOrReplaceUEPolicySet(ctx,
+			&DR.CreateOrReplaceUEPolicySetRequest{UeId: &supi, RequestBody: set})
 		if err != nil {
+			if apiErr, ok := err.(openapi.GenericOpenAPIError); ok {
+				if response, ok := apiErr.Model().(DR.CreateOrReplaceUEPolicySetError); ok && response.ProblemDetails != nil {
+					return response.ProblemDetails, nil
+				}
+			}
 			return nil, err
 		}
-		resp, err := openapi.CallAPI(cfg, req)
-		if err != nil {
-			return nil, err
+		stored, readProblem, readErr := s.GetUEPolicySet(uri, supi)
+		if readErr != nil || readProblem != nil {
+			return readProblem, readErr
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNoContent {
-			return nil, nil
+		if stored == nil || len(stored.Upsis) != 0 {
+			return nil, errors.New("UDR PUT did not remove the old UPSIs")
 		}
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, err
-		}
-		var problem models.ProblemDetails
-		if err := openapi.Deserialize(&problem, body, resp.Header.Get("Content-Type")); err == nil && problem.Status != 0 {
-			return &problem, nil
-		}
-		return nil, fmt.Errorf("UDR UPSI PATCH returned %s", resp.Status)
+		return nil, nil
 	}
 	patch := models.Udr_DR_UePolicySetPatch{Upsis: upsis}
 	_, err = s.getDataSubscription(uri).UEPolicySetDocumentApi.UpdateUEPolicySet(ctx,
@@ -335,6 +349,8 @@ func (s *nudrService) GetAccessAndMobilityPolicyData(ue *pcf_context.UeContext) 
 		return nil, pd, nil
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	client := s.getDataSubscription(udrUri)
 	param := DR.ReadAccessAndMobilityPolicyDataRequest{
 		UeId: &ue.Supi,
@@ -344,6 +360,10 @@ func (s *nudrService) GetAccessAndMobilityPolicyData(ue *pcf_context.UeContext) 
 		return resp.Udr_DR_AmPolicyData, nil, nil
 	}
 	if genericErr, ok := localErr.(openapi.GenericOpenAPIError); ok {
+		response, parsed := genericErr.Model().(DR.ReadAccessAndMobilityPolicyDataError)
+		if parsed && response.ProblemDetails != nil {
+			return nil, response.ProblemDetails, nil
+		}
 		if problemDetails, ok := genericErr.Model().(models.ProblemDetails); ok {
 			return nil, &problemDetails, nil
 		}

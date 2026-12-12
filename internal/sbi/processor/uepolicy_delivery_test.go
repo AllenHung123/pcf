@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/free5gc/openapi"
 	multipart "github.com/free5gc/openapi/mediatype/multipart"
 	"github.com/free5gc/openapi/models"
@@ -20,7 +23,6 @@ import (
 	"github.com/free5gc/pcf/internal/sbi/consumer"
 	"github.com/free5gc/pcf/internal/uepolicy"
 	"github.com/free5gc/pcf/pkg/factory"
-	"github.com/stretchr/testify/require"
 )
 
 type deliveryTimer struct {
@@ -43,6 +45,7 @@ func (c *deliveryClock) after(d time.Duration, f func()) pcf_context.UEPolicyTim
 	c.timers = append(c.timers, t)
 	return t
 }
+
 func (c *deliveryClock) last(t *testing.T) *deliveryTimer {
 	t.Helper()
 	c.mu.Lock()
@@ -172,6 +175,7 @@ func newPolicyAMF(t *testing.T) *policyAMF {
 	t.Cleanup(m.server.Close)
 	return m
 }
+
 func deliveryFixture(t *testing.T) (*Processor, *pcf_context.UEPolicyAssociation, *policyAMF, *deliveryClock) {
 	t.Helper()
 	p, ctx := uePolicyProcessor(t)
@@ -179,8 +183,15 @@ func deliveryFixture(t *testing.T) (*Processor, *pcf_context.UEPolicyAssociation
 	app := p.PCF.(*uePolicyTestPCF)
 	ctx.NrfUri = amf.server.URL
 	ssc := uint8(1)
-	app.cfg.Configuration.URSP = &factory.URSPConfig{Source: "local", Enabled: true, PlmnID: factory.PLMNConfig{MCC: "001", MNC: "01"}, UPSC: 1, T3501: time.Minute,
-		Rules: []factory.URSPRuleConfig{{TrafficDescriptor: factory.URSPTrafficDescriptorConfig{MatchAll: true}, RouteSelectionDescriptors: []factory.RouteSelectionDescriptorConfig{{SSCMode: &ssc, PduSessionType: "IPV4"}}}}}
+	app.cfg.Configuration.URSP = &factory.URSPConfig{
+		Source: "local", Enabled: true, PlmnID: factory.PLMNConfig{MCC: "001", MNC: "01"}, UPSC: 1, T3501: time.Minute,
+		Rules: []factory.URSPRuleConfig{{
+			TrafficDescriptor: factory.URSPTrafficDescriptorConfig{MatchAll: true},
+			RouteSelectionDescriptors: []factory.RouteSelectionDescriptorConfig{
+				{SSCMode: &ssc, PduSessionType: "IPV4"},
+			},
+		}},
+	}
 	var err error
 	app.consumer, err = consumer.NewConsumer(app)
 	require.NoError(t, err)
@@ -193,6 +204,72 @@ func deliveryFixture(t *testing.T) (*Processor, *pcf_context.UEPolicyAssociation
 	t.Cleanup(func() { amf.deleteStatus.Store(204); p.DeleteUEPolicyAssociation(a.ID) })
 	return p, a, amf, clock
 }
+
+func TestUEPolicyDeleteFlushesPendingUPSIs(t *testing.T) {
+	p, a, _, _ := deliveryFixture(t)
+	var writes atomic.Int32
+	udr := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPatch, r.Method)
+		require.Equal(t, "/nudr-dr/v2/policy-data/ues/"+a.Request.Supi+"/ue-policy-set", r.URL.Path)
+		writes.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	udr.Config.Protocols = new(http.Protocols)
+	udr.Config.Protocols.SetUnencryptedHTTP2(true)
+	udr.Start()
+	defer udr.Close()
+	a.SetUDRPolicySet(udr.URL, &models.Udr_DR_UePolicySet{})
+	p.StartUEPolicyDelivery(a.ID)
+	tx, _ := a.TransactionSnapshot()
+	require.NotNil(t, tx)
+	p.uePolicyConfig().Source = "udr"
+	// A refresh may already hold deliveryMu while waiting on the UDR.
+	a.LockDelivery()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.HandleUEPolicyN1Response(a.ID, "sub-1", []byte{tx.PTI, uepolicy.MessageTypeManageComplete})
+	}()
+	select {
+	case err := <-done:
+		a.UnlockDelivery()
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		a.UnlockDelivery()
+		t.Fatal("N1 response blocked on delivery")
+	}
+	require.Zero(t, writes.Load())
+	keys, _, queued := a.PendingUPSIs()
+	require.True(t, queued)
+	require.NotEmpty(t, keys)
+	require.Nil(t, p.DeleteUEPolicyAssociation(a.ID))
+	require.EqualValues(t, 1, writes.Load())
+	_, _, pending := a.PendingUPSIs()
+	require.False(t, pending)
+}
+
+func TestUEPolicyResultDoesNotRestoreUnreportedUPSI(t *testing.T) {
+	p, a, _, _ := deliveryFixture(t)
+	config := p.uePolicyConfig()
+	command, err := uepolicy.EncodeManageCommand(0x80, *config)
+	require.NoError(t, err)
+	instructions, err := uepolicy.CommandInstructions(command)
+	require.NoError(t, err)
+	require.Len(t, instructions, 1)
+	current := instructions[0].UPSI
+	staleBytes, err := base64.StdEncoding.DecodeString(current)
+	require.NoError(t, err)
+	staleBytes[len(staleBytes)-1]++
+	stale := base64.StdEncoding.EncodeToString(staleBytes)
+	a.SetUDRPolicySet("", &models.Udr_DR_UePolicySet{Upsis: []string{current, stale}})
+	config.Source = "udr"
+	p.recordUEPolicyResult(a, &pcf_context.UEPolicyTransaction{Command: command},
+		&uepolicy.Response{Type: uepolicy.MessageTypeManageComplete})
+	keys, seq, pending := a.PendingUPSIs()
+	require.True(t, pending)
+	require.Equal(t, []string{current}, keys)
+	a.ClearPendingUPSIs(seq)
+}
+
 func rejectFor(pti byte) []byte { return []byte{pti, 3, 0, 9, 1, 0, 0xf1, 0x10, 0, 1, 0, 1, 0x6f} }
 
 func TestUEPolicyRegistrationDeferralReusesAssociationAndSubscription(t *testing.T) {

@@ -255,7 +255,8 @@ func TestUEPolicyCreateSubscribesThenTransfersAndCleansUp(t *testing.T) {
 		},
 	}
 	ssc := uint8(1)
-	cfg := &factory.Config{Configuration: &factory.Configuration{URSP: &factory.URSPConfig{Source: "local",
+	cfg := &factory.Config{Configuration: &factory.Configuration{URSP: &factory.URSPConfig{
+		// Legacy local policy with rules and no source.
 		Enabled: true, PlmnID: factory.PLMNConfig{MCC: "001", MNC: "01"}, UPSC: 1, T3501: time.Hour,
 		Rules: []factory.URSPRuleConfig{{
 			TrafficDescriptor:         factory.URSPTrafficDescriptorConfig{MatchAll: true},
@@ -277,6 +278,9 @@ func TestUEPolicyCreateSubscribesThenTransfersAndCleansUp(t *testing.T) {
 	require.NotNil(t, active)
 	require.NoError(t, processor.HandleUEPolicyN1Response(association.ID, "sub-1",
 		[]byte{active.PTI, uepolicy.MessageTypeManageComplete}))
+	_, _, pending := association.PendingUPSIs()
+	require.False(t, pending)
+	require.Nil(t, processor.RefreshUEPolicyAssociation(association.ID))
 	require.Nil(t, processor.DeleteUEPolicyAssociation(association.ID))
 	require.Equal(t, "unsubscribe", <-events)
 }

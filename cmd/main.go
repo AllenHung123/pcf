@@ -13,7 +13,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -56,7 +55,8 @@ func main() {
 		},
 	}
 	if err := app.Run(os.Args); err != nil {
-		fmt.Printf("PCF Run Error: %v\n", err)
+		logger.MainLog.Errorf("PCF Run Error: %v", err)
+		os.Exit(1)
 	}
 }
 

@@ -195,7 +195,7 @@ func (a *PcfApp) Start() {
 			a.metricsServer.Run(&a.wg)
 		}()
 	}
-	if ursp := a.cfg.Configuration.URSP; ursp != nil && ursp.Enabled && ursp.Source != "local" {
+	if ursp := a.cfg.Configuration.URSP; ursp != nil && ursp.Enabled && !ursp.UsesLocalRules() {
 		a.wg.Add(1)
 		go func() {
 			defer a.wg.Done()

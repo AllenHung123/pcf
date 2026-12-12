@@ -15,21 +15,24 @@ import (
 	"strings"
 
 	"github.com/free5gc/openapi/models"
-
 	"github.com/free5gc/pcf/pkg/factory"
 )
 
 // EncodeUDRManageCommand wraps the UE policy section contents stored by UDR
 // in the TS 24.501 management list. The UPSI is five octets: PLMN and UPSC.
 // Only sections for the configured home PLMN are delivered in this scope.
-func EncodeUDRManageCommand(pti byte, plmn factory.PLMNConfig, set *models.Udr_DR_UePolicySet) ([]byte, []uint16, error) {
+func EncodeUDRManageCommand(
+	pti byte, plmn factory.PLMNConfig, set *models.Udr_DR_UePolicySet,
+) ([]byte, []uint16, error) {
 	return encodeUDRManageCommand(pti, plmn, set, nil, false)
 }
 
 // EncodeUDRDeltaCommand adds/updates the sections missing from the UE and
 // removes UE-reported UPSIs absent from the desired UDR set for this PLMN.
 // A nil command means that no management instruction is required.
-func EncodeUDRDeltaCommand(pti byte, plmn factory.PLMNConfig, set *models.Udr_DR_UePolicySet, held map[string]bool) ([]byte, []uint16, error) {
+func EncodeUDRDeltaCommand(
+	pti byte, plmn factory.PLMNConfig, set *models.Udr_DR_UePolicySet, held map[string]bool,
+) ([]byte, []uint16, error) {
 	return encodeUDRManageCommand(pti, plmn, set, held, true)
 }
 
@@ -45,7 +48,9 @@ func UPSIBelongsToPLMN(key string, plmn factory.PLMNConfig) (bool, error) {
 	return bytes.Equal(identifier[:3], encodedPLMN), nil
 }
 
-func encodeUDRManageCommand(pti byte, plmn factory.PLMNConfig, set *models.Udr_DR_UePolicySet, held map[string]bool, known bool) ([]byte, []uint16, error) {
+func encodeUDRManageCommand(
+	pti byte, plmn factory.PLMNConfig, set *models.Udr_DR_UePolicySet, held map[string]bool, known bool,
+) ([]byte, []uint16, error) {
 	if pti < 0x80 || pti > 0xfe {
 		return nil, nil, fmt.Errorf("invalid PCF PTI %d", pti)
 	}
@@ -200,13 +205,9 @@ func EncodeManageCommand(pti byte, cfg factory.URSPConfig) ([]byte, error) {
 		return nil, err
 	}
 
-	ursp, err := EncodeURSPRules(cfg.Rules)
+	part, err := encodeURSPPart(cfg.Rules)
 	if err != nil {
 		return nil, err
-	}
-	part, err := length16(append([]byte{policyPartTypeURSP}, ursp...))
-	if err != nil {
-		return nil, fmt.Errorf("UE policy part: %w", err)
 	}
 	instructionBody := make([]byte, 2, 2+len(part))
 	binary.BigEndian.PutUint16(instructionBody, cfg.UPSC)
@@ -231,6 +232,36 @@ func EncodeManageCommand(pti byte, cfg factory.URSPConfig) ([]byte, error) {
 		return nil, fmt.Errorf("MANAGE UE POLICY COMMAND exceeds 65535 octets")
 	}
 	return append([]byte{pti, MessageTypeManageCommand}, list...), nil
+}
+
+func encodeURSPPart(rules []factory.URSPRuleConfig) ([]byte, error) {
+	ursp, err := EncodeURSPRules(rules)
+	if err != nil {
+		return nil, err
+	}
+	part, err := length16(append([]byte{policyPartTypeURSP}, ursp...))
+	if err != nil {
+		return nil, fmt.Errorf("UE policy part: %w", err)
+	}
+	return part, nil
+}
+
+// FallbackPolicySet lets predefined rules use the same delta and delivery logic as UDR policies.
+func FallbackPolicySet(plmn factory.PLMNConfig, f factory.URSPFallback) (*models.Udr_DR_UePolicySet, error) {
+	id, err := encodePLMN(plmn)
+	if err != nil {
+		return nil, err
+	}
+	part, err := encodeURSPPart(f.Rules)
+	if err != nil {
+		return nil, err
+	}
+	key := base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint16(id, f.UPSC))
+	return &models.Udr_DR_UePolicySet{
+		UePolicySections: map[string]models.Udr_DR_UePolicySection{
+			key: {Upsi: key, UePolicySectionInfo: base64.StdEncoding.EncodeToString(part)},
+		},
+	}, nil
 }
 
 // EncodeURSPRules encodes TS 24.526 section 5.2 URSP rule contents (without
@@ -559,7 +590,9 @@ type CommandInstruction struct {
 // CommandInstructions reads the immutable command snapshot used for result
 // correlation and UDR UPSI writeback. This URSP subset emits one PLMN sublist.
 func CommandInstructions(command []byte) ([]CommandInstruction, error) {
-	if len(command) < 13 || command[1] != MessageTypeManageCommand || int(binary.BigEndian.Uint16(command[2:4])) != len(command)-4 || int(binary.BigEndian.Uint16(command[4:6])) != len(command)-6 {
+	if len(command) < 13 || command[1] != MessageTypeManageCommand ||
+		int(binary.BigEndian.Uint16(command[2:4])) != len(command)-4 ||
+		int(binary.BigEndian.Uint16(command[4:6])) != len(command)-6 {
 		return nil, fmt.Errorf("malformed UE policy command")
 	}
 	plmn, err := decodePLMN(command[6:9])
